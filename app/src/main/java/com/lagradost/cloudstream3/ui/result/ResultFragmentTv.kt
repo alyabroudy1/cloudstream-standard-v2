@@ -34,6 +34,7 @@ import com.lagradost.cloudstream3.services.SubscriptionWorkManager
 import com.lagradost.cloudstream3.ui.WatchType
 import com.lagradost.cloudstream3.ui.download.DownloadButtonSetup
 import com.lagradost.cloudstream3.ui.player.ExtractorLinkGenerator
+import com.lagradost.cloudstream3.ui.browser.VideoSnifferBrowserDialog
 import com.lagradost.cloudstream3.ui.player.GeneratorPlayer
 import com.lagradost.cloudstream3.ui.player.NEXT_WATCH_EPISODE_PERCENTAGE
 import com.lagradost.cloudstream3.ui.quicksearch.QuickSearchFragment
@@ -295,7 +296,9 @@ class ResultFragmentTv : Fragment() {
                         resultBookmarkButton,
                         resultFavoriteButton,
                         resultSubscribeButton,
-                        resultSearchButton
+                        resultSearchButton,
+                        resultCastActionButton,
+                        resultBrowserButton
                     )
                     for (requestView in views) {
                         if (!requestView.isVisible) continue
@@ -332,6 +335,7 @@ class ResultFragmentTv : Fragment() {
                 resultSubscribeButton to resultSubscribeText,
                 resultSearchButton to resultSearchText,
                 resultCastActionButton to resultCastActionText,
+                resultBrowserButton to resultBrowserText,
                 resultEpisodesShowButton to resultEpisodesShowText
             ).forEach { (button, text) ->
 
@@ -845,7 +849,7 @@ class ResultFragmentTv : Fragment() {
                         resultPlayMovieButton.requestFocus()
 
                     // Stops last button right focus
-                    resultSearchButton.nextFocusRightId = R.id.result_search_Button
+                    resultBrowserButton.nextFocusRightId = R.id.result_browser_button
                 }
             }
         }
@@ -1084,6 +1088,20 @@ class ResultFragmentTv : Fragment() {
                         resultSearchButton.setOnClickListener {
                             QuickSearchFragment.pushSearch(activity, d.title)
                         }
+
+                        val validUrl = d.url.startsWith("http")
+                        resultBrowser.isVisible = validUrl
+                        resultBrowserButton.setOnClickListener {
+                            activity?.let { act ->
+                                VideoSnifferBrowserDialog.show(
+                                    activity = act,
+                                    url = d.url,
+                                    title = d.title,
+                                    poster = (d.posterImage as? com.lagradost.cloudstream3.utils.UiImage.Image)?.url,
+                                    apiName = d.apiName.asStringNull(context) ?: storedData.apiName
+                                )
+                            }
+                        }
                     }
 
                     is Resource.Loading -> {
@@ -1093,6 +1111,15 @@ class ResultFragmentTv : Fragment() {
                     is Resource.Failure -> {
                         resultErrorText.text =
                             storedData.url.plus("\n") + data.errorString
+                        resultReloadConnectionOpenInBrowser.setOnClickListener {
+                            activity?.let { act ->
+                                VideoSnifferBrowserDialog.show(
+                                    activity = act,
+                                    url = storedData.url,
+                                    apiName = storedData.apiName
+                                )
+                            }
+                        }
                     }
                 }
 
@@ -1101,7 +1128,8 @@ class ResultFragmentTv : Fragment() {
                 resultLoading.isVisible = data is Resource.Loading
 
                 resultLoadingError.isVisible = data is Resource.Failure
-                //resultReloadConnectionOpenInBrowser.isVisible = data is Resource.Failure
+                resultReloadConnectionOpenInBrowser.isVisible =
+                    data is Resource.Failure && storedData.url.startsWith("http")
             }
         }
     }

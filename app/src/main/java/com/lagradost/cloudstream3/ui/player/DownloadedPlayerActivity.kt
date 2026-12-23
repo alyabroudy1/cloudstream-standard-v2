@@ -33,13 +33,34 @@ class DownloadedPlayerActivity : AppCompatActivity() {
         setContentView(R.layout.empty_layout)
         Log.i(dTAG, "onCreate")
 
-        val data = intent.data
-
-        if (OfflinePlaybackHelper.playIntent(activity = this, intent = intent)) {
+        if (!handleIncomingIntent(intent)) {
+            finish()
             return
         }
 
-        if (intent?.action == Intent.ACTION_SEND || intent?.action == Intent.ACTION_OPEN_DOCUMENT || intent?.action == Intent.ACTION_VIEW) {
+        attachBackPressedCallback("DownloadedPlayerActivity") { finish() }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingIntent(intent)
+    }
+
+    private fun handleIncomingIntent(intent: Intent?): Boolean {
+        if (intent == null) return false
+        val data = intent.data
+
+        if (OfflinePlaybackHelper.playIntent(activity = this, intent = intent)) {
+            return true
+        }
+
+        // Handle Web Video Caster / external casting HTTP(S) video intents with headers & subtitles
+        if (OfflinePlaybackHelper.playExternalVideoIntent(activity = this, intent = intent)) {
+            return true
+        }
+
+        if (intent.action == Intent.ACTION_SEND || intent.action == Intent.ACTION_OPEN_DOCUMENT || intent.action == Intent.ACTION_VIEW) {
             val extraText = safe { // I dont trust android
                 intent.getStringExtra(Intent.EXTRA_TEXT)
             }
@@ -57,17 +78,14 @@ class DownloadedPlayerActivity : AppCompatActivity() {
             else if (extraText != null)
                 playLink(this, extraText)
             else {
-                finish()
-                return
+                return false
             }
+            return true
         } else if (data?.scheme == "content") {
             playUri(this, data)
-        } else {
-            finish()
-            return
+            return true
         }
-
-        attachBackPressedCallback("DownloadedPlayerActivity") { finish() }
+        return false
     }
 
     override fun onResume() {

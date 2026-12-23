@@ -124,7 +124,6 @@ https://developer.android.com/design/ui/tv/samples/jet-fit
             android:text="@string/reload_error"
             app:icon="@drawable/ic_baseline_autorenew_24" />
 
-        <!--
         <com.google.android.material.button.MaterialButton
             android:id="@+id/result_reload_connection_open_in_browser"
             style="@style/BlackButton"
@@ -136,7 +135,6 @@ https://developer.android.com/design/ui/tv/samples/jet-fit
             android:minWidth="200dp"
             android:text="@string/result_open_in_browser"
             app:icon="@drawable/ic_baseline_public_24" />
-            -->
 
         <TextView
             android:id="@+id/result_error_text"
@@ -519,6 +517,30 @@ https://developer.android.com/design/ui/tv/samples/jet-fit
                         android:id="@+id/result_cast_action_text"
                         style="@style/ResultMarqueeButtonText"
                         android:text="@string/cast_to_device" />
+
+                </LinearLayout>
+
+                <LinearLayout
+                    android:id="@+id/result_browser"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginEnd="8dp"
+                    android:orientation="vertical">
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/result_browser_button"
+                        style="@style/ResultSmallButtonTV"
+                        android:focusable="true"
+                        android:nextFocusUp="@id/result_browser_button"
+                        android:nextFocusDown="@id/result_description"
+                        android:tag="@string/tv_no_focus_tag"
+                        app:icon="@drawable/ic_baseline_public_24"
+                        app:iconPadding="0dp" />
+
+                    <TextView
+                        android:id="@+id/result_browser_text"
+                        style="@style/ResultMarqueeButtonText"
+                        android:text="@string/result_open_in_browser" />
 
                 </LinearLayout>
 

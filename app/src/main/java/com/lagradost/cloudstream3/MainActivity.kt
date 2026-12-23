@@ -738,6 +738,35 @@ class MainActivity : AppCompatActivity(), ColorPickerDialogListener, BiometricCa
 
     private fun handleAppIntent(intent: Intent?) {
         if (intent == null) return
+
+        // Handle shared links from Chrome or any app (ACTION_SEND, text/plain) -> open in Sniffer Browser
+        if (intent.action == Intent.ACTION_SEND && intent.type == "text/plain") {
+            val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
+                ?: intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString()
+            val sharedUrl = sharedText?.let { text ->
+                Regex("""https?://[^\s"'<>]+""", RegexOption.IGNORE_CASE)
+                    .find(text)
+                    ?.value
+                    ?.trimEnd('.', ',', ')', ']', ';')
+            }
+            if (!sharedUrl.isNullOrBlank()) {
+                val sharedTitle = intent.getStringExtra(Intent.EXTRA_SUBJECT)
+                    ?.takeIf { it.isNotBlank() }
+                // Clear action so configuration changes don't re-open the same shared link
+                intent.action = null
+                window?.decorView?.post {
+                    if (!isFinishing && !isDestroyed) {
+                        com.lagradost.cloudstream3.ui.browser.VideoSnifferBrowserDialog.show(
+                            activity = this,
+                            url = sharedUrl,
+                            title = sharedTitle
+                        )
+                    }
+                }
+                return
+            }
+        }
+
         val str = intent.dataString
         loadCache()
 

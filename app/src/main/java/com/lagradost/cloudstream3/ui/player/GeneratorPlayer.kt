@@ -75,6 +75,8 @@ import com.lagradost.cloudstream3.subtitles.AbstractSubtitleEntities
 import com.lagradost.cloudstream3.subtitles.AbstractSubtitleEntities.SubtitleSearch
 import com.lagradost.cloudstream3.syncproviders.AccountManager.Companion.subtitleProviders
 import com.lagradost.cloudstream3.TvType
+import androidx.appcompat.app.AlertDialog
+import com.lagradost.cloudstream3.ui.browser.VideoSnifferBrowserDialog
 import com.lagradost.cloudstream3.ui.download.DownloadButtonSetup
 import com.lagradost.cloudstream3.ui.player.CS3IPlayer.Companion.preferredAudioTrackLanguage
 import com.lagradost.cloudstream3.ui.player.CustomDecoder.Companion.updateForcedEncoding
@@ -1528,8 +1530,45 @@ class GeneratorPlayer : FullScreenPlayer() {
     private fun noLinksFound() {
         viewModel.forceClearCache = true
 
-        showToast(R.string.no_links_found_toast, Toast.LENGTH_SHORT)
+        val act = activity
+        val episode = viewModel.getMeta() as? ResultEpisode
+        val repoPage = (lastUsedGenerator as? RepoLinkGenerator)?.page
+        val targetUrl = episode?.data?.takeIf { it.startsWith("http", ignoreCase = true) }
+            ?: repoPage?.url?.takeIf { it.startsWith("http", ignoreCase = true) }
+        val title = episode?.headerName?.takeIf { it.isNotBlank() }
+            ?: episode?.name
+            ?: repoPage?.name
+        val poster = episode?.poster ?: repoPage?.posterUrl
+        val apiName = episode?.apiName ?: repoPage?.apiName ?: "Sniffer"
+
         activity?.popCurrentPage()
+
+        if (act != null && !targetUrl.isNullOrBlank()) {
+            act.window?.decorView?.post {
+                if (act.isFinishing || act.isDestroyed) return@post
+                try {
+                    AlertDialog.Builder(act, R.style.AlertDialogCustom)
+                        .setTitle(R.string.no_links_found_toast)
+                        .setMessage("Open the page in the Video Sniffer Browser to intercept and play the video?")
+                        .setPositiveButton("Open Sniffer Browser") { dialog, _ ->
+                            dialog.dismiss()
+                            VideoSnifferBrowserDialog.show(
+                                activity = act,
+                                url = targetUrl,
+                                title = title,
+                                poster = poster,
+                                apiName = apiName
+                            )
+                        }
+                        .setNegativeButton(android.R.string.cancel, null)
+                        .show()
+                } catch (_: Exception) {
+                    showToast(R.string.no_links_found_toast, Toast.LENGTH_SHORT)
+                }
+            }
+        } else {
+            showToast(R.string.no_links_found_toast, Toast.LENGTH_SHORT)
+        }
     }
 
     private fun startPlayer() {

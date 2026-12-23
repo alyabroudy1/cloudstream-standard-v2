@@ -66,6 +66,7 @@ import com.lagradost.cloudstream3.ui.search.SearchHelper
 import com.lagradost.cloudstream3.utils.AppContextUtils.getNameFull
 import com.lagradost.cloudstream3.utils.AppContextUtils.isCastApiAvailable
 import com.lagradost.cloudstream3.utils.AppContextUtils.loadCache
+import com.lagradost.cloudstream3.ui.browser.VideoSnifferBrowserDialog
 import com.lagradost.cloudstream3.utils.AppContextUtils.openBrowser
 import com.lagradost.cloudstream3.utils.AppContextUtils.updateHasTrailers
 import com.lagradost.cloudstream3.utils.BatteryOptimizationChecker.openBatteryOptimizationSettings
@@ -268,7 +269,32 @@ open class ResultFragmentPhone : FullScreenPlayer() {
     var selectEpisodeRange: String? = null
     var selectSort: EpisodeSortType? = null
 
-    private fun setUrl(url: String?) {
+    private fun openSnifferBrowser(
+        url: String,
+        title: String? = null,
+        poster: String? = null,
+        apiName: String? = null
+    ) {
+        val act = activity
+        if (act != null) {
+            VideoSnifferBrowserDialog.show(
+                activity = act,
+                url = url,
+                title = title,
+                poster = poster,
+                apiName = apiName ?: "Sniffer"
+            )
+        } else {
+            context?.openBrowser(url)
+        }
+    }
+
+    private fun setUrl(
+        url: String?,
+        title: String? = null,
+        poster: String? = null,
+        apiName: String? = null
+    ) {
         if (url == null) {
             binding?.resultOpenInBrowser?.isVisible = false
             return
@@ -279,16 +305,20 @@ open class ResultFragmentPhone : FullScreenPlayer() {
         binding?.resultOpenInBrowser?.apply {
             isVisible = valid
             setOnClickListener {
+                openSnifferBrowser(url, title, poster, apiName)
+            }
+            setOnLongClickListener {
                 context?.openBrowser(url)
+                true
             }
         }
 
         resultBinding?.resultReloadConnectionOpenInBrowser?.setOnClickListener {
-            view?.context?.openBrowser(url)
+            openSnifferBrowser(url, title, poster, apiName)
         }
 
         resultBinding?.resultMetaSite?.setOnClickListener {
-            view?.context?.openBrowser(url)
+            openSnifferBrowser(url, title, poster, apiName)
         }
     }
 
@@ -904,7 +934,12 @@ open class ResultFragmentPhone : FullScreenPlayer() {
                                 logError(e)
                             }
                         }
-                        setUrl(d.url)
+                        setUrl(
+                            d.url,
+                            d.title,
+                            (d.posterImage as? com.lagradost.cloudstream3.utils.UiImage.Image)?.url,
+                            d.apiName.asStringNull(context) ?: storedData.apiName
+                        )
                         resultBookmarkFab.apply {
                             isVisible = true
                             extend()
