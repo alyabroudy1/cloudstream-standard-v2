@@ -173,13 +173,13 @@ open class LinearListLayout(context: Context?) :
         } else {
             if (direction == View.FOCUS_RIGHT) getNextDirection(
                 focused,
-                FocusDirection.End
+                if (isLayoutRTL) FocusDirection.Start else FocusDirection.End
             )?.let { newFocus ->
                 return newFocus
             }
             if (direction == View.FOCUS_LEFT) getNextDirection(
                 focused,
-                FocusDirection.Start
+                if (isLayoutRTL) FocusDirection.End else FocusDirection.Start
             )?.let { newFocus ->
                 return newFocus
             }

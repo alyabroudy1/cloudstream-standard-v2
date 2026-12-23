@@ -153,6 +153,7 @@
         android:id="@+id/search_master_recycler"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
+        android:layout_marginStart="@dimen/navbar_width"
 
         android:background="?attr/primaryBlackBackground"
         android:descendantFocusability="afterDescendants"
@@ -191,6 +192,7 @@
             android:layout_gravity="bottom"
             android:layout_margin="0dp"
             android:layout_marginStart="@dimen/navbar_width"
+            android:nextFocusLeft="@id/navigation_search"
             android:nextFocusUp="@id/search_history_recycler"
             android:padding="0dp"
             android:text="@string/clear_history"

@@ -193,14 +193,10 @@ class EpisodeAdapter(
                 }
 
                 if (isLayout(TV)) {
-                    val isRtl = binding.root.context.resources.configuration.layoutDirection == View.LAYOUT_DIRECTION_RTL
-                    if (isRtl) {
-                        episodeHolderLarge.nextFocusLeftId = R.id.download_button
-                        downloadButton.nextFocusRightId = R.id.episode_holder_large
-                    } else {
-                        episodeHolderLarge.nextFocusRightId = R.id.download_button
-                        downloadButton.nextFocusLeftId = R.id.episode_holder_large
-                    }
+                    // CommonActivity.getNextFocus() mirrors DPAD_LEFT/DPAD_RIGHT in RTL automatically,
+                    // so nextFocusRightId = logical End (download) and nextFocusLeftId = logical Start (card).
+                    episodeHolderLarge.nextFocusRightId = R.id.download_button
+                    downloadButton.nextFocusLeftId = R.id.episode_holder_large
                 }
 
                 downloadButton.isVisible = hasDownloadSupport
@@ -399,14 +395,9 @@ class EpisodeAdapter(
 
             binding.apply {
                 if (isLayout(TV)) {
-                    val isRtl = binding.root.context.resources.configuration.layoutDirection == View.LAYOUT_DIRECTION_RTL
-                    if (isRtl) {
-                        episodeHolder.nextFocusLeftId = R.id.download_button
-                        downloadButton.nextFocusRightId = R.id.episode_holder
-                    } else {
-                        episodeHolder.nextFocusRightId = R.id.download_button
-                        downloadButton.nextFocusLeftId = R.id.episode_holder
-                    }
+                    // CommonActivity.getNextFocus() mirrors DPAD_LEFT/DPAD_RIGHT in RTL automatically.
+                    episodeHolder.nextFocusRightId = R.id.download_button
+                    downloadButton.nextFocusLeftId = R.id.episode_holder
                 }
                 downloadButton.isVisible = hasDownloadSupport
                 downloadButton.setDefaultClickListener(

@@ -131,30 +131,23 @@ object AppContextUtils {
     fun View.isRtl() = this.layoutDirection == LAYOUT_DIRECTION_RTL
 
     /**
-     * Sets the focus target for the "start" direction (towards the nav rail).
-     * CommonActivity.getNextFocus() maps:
-     *   FocusDirection.Start → nextFocusLeftId (LTR) or nextFocusRightId (RTL)
-     * So we set the correct physical field.
+     * Sets the focus target for the logical "start" direction (towards the nav rail).
+     * CommonActivity.dispatchKeyEvent + getNextFocus already mirror DPAD_LEFT/DPAD_RIGHT
+     * in RTL:
+     *   - Logical Start = DPAD_LEFT (LTR) / DPAD_RIGHT (RTL) → both read `nextFocusLeftId`
+     *   - Logical End   = DPAD_RIGHT (LTR) / DPAD_LEFT (RTL) → both read `nextFocusRightId`
+     * Do NOT swap by `isRtl()` here, otherwise RTL double-swaps and reverses navigation.
      */
     fun View.setNextFocusStartId(id: Int) {
-        if (isRtl()) {
-            nextFocusRightId = id
-        } else {
-            nextFocusLeftId = id
-        }
+        nextFocusLeftId = id
     }
 
     /**
-     * Sets the focus target for the "end" direction (away from the nav rail).
-     * CommonActivity.getNextFocus() maps:
-     *   FocusDirection.End → nextFocusRightId (LTR) or nextFocusLeftId (RTL)
+     * Sets the focus target for the logical "end" direction (away from the nav rail).
+     * See [setNextFocusStartId] for why `nextFocusRightId` works for both LTR and RTL.
      */
     fun View.setNextFocusEndId(id: Int) {
-        if (isRtl()) {
-            nextFocusLeftId = id
-        } else {
-            nextFocusRightId = id
-        }
+        nextFocusRightId = id
     }
 
     fun BottomSheetDialog?.ownHide() {

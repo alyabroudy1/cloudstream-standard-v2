@@ -445,69 +445,41 @@ class ResultFragmentTv : Fragment() {
             //   D-pad RIGHT → FocusDirection.End → reads nextFocusLeft in RTL
             // So RecyclerViews must use PHYSICAL LTR directions (left=outward, right=inward)
             // to avoid double-swapping. Only regular Views (no LinearListLayout) need
-            val isRtl = view.context.resources.configuration.layoutDirection == View.LAYOUT_DIRECTION_RTL
+            // CommonActivity.getNextFocus() already mirrors DPAD_LEFT/DPAD_RIGHT in RTL:
+            //   Logical End (toward episodes panel: RIGHT in LTR, LEFT in RTL) -> reads nextFocusRightId.
+            // Do NOT swap by isRtl here, or RTL double-swaps and reverses the direction.
+            resultEpisodesShowButton.nextFocusRightId = R.id.redirect_to_episodes
 
-            // Episodes show button is a regular View (no LinearListLayout),
-            // so it needs manual RTL swap for the direction that opens the panel.
-            if (isRtl) {
-                resultEpisodesShowButton.nextFocusLeftId = R.id.redirect_to_episodes
-            } else {
-                resultEpisodesShowButton.nextFocusRightId = R.id.redirect_to_episodes
-            }
-
-            // Episode panel chain: dub → season → range → episodes
-            // In LTR: panel is on the RIGHT, so LEFT=back out, RIGHT=deeper
-            // In RTL: panel is on the LEFT, so RIGHT=back out, LEFT=deeper
-            // "outward" = physical direction toward main content
-            // "inward" = physical direction deeper into the panel
-            if (isRtl) {
-                // RTL: panel on LEFT side. RIGHT=outward, LEFT=inward
-                resultDubSelection.nextFocusRightId = R.id.result_episodes_show
-                resultDubSelection.nextFocusLeftId = R.id.result_season_selection
-
-                resultSeasonSelection.nextFocusRightId = R.id.result_dub_selection
-                resultSeasonSelection.nextFocusLeftId = R.id.result_range_selection
-
-                resultRangeSelection.nextFocusRightId = R.id.result_season_selection
-                resultRangeSelection.nextFocusLeftId = R.id.result_episodes
-
-                resultEpisodes.nextFocusRightId = R.id.result_range_selection
-            } else {
-                // LTR: panel on RIGHT side. LEFT=outward, RIGHT=inward
-                resultDubSelection.nextFocusLeftId = R.id.result_episodes_show
-                resultDubSelection.nextFocusRightId = R.id.result_season_selection
-
-                resultSeasonSelection.nextFocusLeftId = R.id.result_dub_selection
-                resultSeasonSelection.nextFocusRightId = R.id.result_range_selection
-
-                resultRangeSelection.nextFocusLeftId = R.id.result_season_selection
-                resultRangeSelection.nextFocusRightId = R.id.result_episodes
-
-                resultEpisodes.nextFocusLeftId = R.id.result_range_selection
-            }
-
+            // Episode panel chain (logical Start -> End):
+            //   result_episodes_show <-> dub <-> season <-> range <-> episodes
+            // LinearListLayout handles LTR/RTL mirroring via nextStart (outward) and nextEnd (inward).
             resultEpisodes.setLinearListLayout(
                 isHorizontal = false,
                 nextUp = FOCUS_SELF,
                 nextDown = FOCUS_SELF,
-                // Block the "inward" end: FOCUS_SELF on the far side
+                nextStart = R.id.result_range_selection,
                 nextEnd = FOCUS_SELF,
-                nextStart = View.NO_ID,
             )
             resultDubSelection.setLinearListLayout(
                 isHorizontal = false,
                 nextUp = FOCUS_SELF,
                 nextDown = FOCUS_SELF,
-            )
-            resultRangeSelection.setLinearListLayout(
-                isHorizontal = false,
-                nextUp = FOCUS_SELF,
-                nextDown = FOCUS_SELF,
+                nextStart = R.id.result_episodes_show,
+                nextEnd = R.id.result_season_selection,
             )
             resultSeasonSelection.setLinearListLayout(
                 isHorizontal = false,
                 nextUp = FOCUS_SELF,
                 nextDown = FOCUS_SELF,
+                nextStart = R.id.result_dub_selection,
+                nextEnd = R.id.result_range_selection,
+            )
+            resultRangeSelection.setLinearListLayout(
+                isHorizontal = false,
+                nextUp = FOCUS_SELF,
+                nextDown = FOCUS_SELF,
+                nextStart = R.id.result_season_selection,
+                nextEnd = R.id.result_episodes,
             )
 
             /*.layoutManager =

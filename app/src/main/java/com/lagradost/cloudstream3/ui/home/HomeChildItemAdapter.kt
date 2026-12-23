@@ -195,18 +195,15 @@ open class HomeChildItemAdapter(
         when (val binding = holder.view) {
             is HomeResultGridBinding -> {
                 updateLayoutParms(binding.backgroundCard, setWidth, setHeight)
-
-                if (isFirstItem) { // to fix tv
-                    binding.backgroundCard.nextFocusLeftId = R.id.nav_rail_view
-                }
+                // Always reset when recycled so non-first cards never jump unexpectedly to nav_rail_view
+                binding.backgroundCard.nextFocusLeftId =
+                    if (isFirstItem) R.id.nav_rail_view else View.NO_ID
             }
 
             is HomeResultGridExpandedBinding -> {
                 updateLayoutParms(binding.backgroundCard, setWidth, setHeight)
-
-                if (isFirstItem) { // to fix tv
-                    binding.backgroundCard.nextFocusLeftId = R.id.nav_rail_view
-                }
+                binding.backgroundCard.nextFocusLeftId =
+                    if (isFirstItem) R.id.nav_rail_view else View.NO_ID
             }
         }
     }
