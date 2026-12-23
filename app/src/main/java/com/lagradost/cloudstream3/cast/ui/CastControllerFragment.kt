@@ -48,7 +48,9 @@ class CastControllerFragment : Fragment() {
     private lateinit var durationView: TextView
     private lateinit var seekBar: SeekBar
     private lateinit var prevBtn: ImageButton
+    private lateinit var rewind15Btn: TextView
     private lateinit var playPauseBtn: ImageButton
+    private lateinit var forward30Btn: TextView
     private lateinit var nextBtn: ImageButton
     private lateinit var stopBtn: ImageButton
     private lateinit var volumeBar: SeekBar
@@ -56,6 +58,7 @@ class CastControllerFragment : Fragment() {
     // State
     private var currentDurationMs = 0L
     private var currentPositionMs = 0L
+    private var lastSavedProgressTimeMs = 0L
     private var isSeeking = false
     private var isAdjustingVolume = false
     private var sessionListener: CastSessionListener? = null
@@ -88,7 +91,9 @@ class CastControllerFragment : Fragment() {
         durationView = view.findViewById(R.id.cast_controller_duration)
         seekBar = view.findViewById(R.id.cast_controller_seek)
         prevBtn = view.findViewById(R.id.cast_controller_prev)
+        rewind15Btn = view.findViewById(R.id.cast_controller_rewind_15)
         playPauseBtn = view.findViewById(R.id.cast_controller_play_pause)
+        forward30Btn = view.findViewById(R.id.cast_controller_forward_30)
         nextBtn = view.findViewById(R.id.cast_controller_next)
         stopBtn = view.findViewById(R.id.cast_controller_stop)
         volumeBar = view.findViewById(R.id.cast_controller_volume)
@@ -108,10 +113,14 @@ class CastControllerFragment : Fragment() {
         playPauseBtn.setOnClickListener {
             val session = CastSessionManager.activeSession.value ?: return@setOnClickListener
             viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
-                when (session.state.value) {
-                    CastSessionState.PLAYING -> session.pause()
-                    CastSessionState.PAUSED -> session.play()
-                    else -> { /* ignore */ }
+                try {
+                    when (session.state.value) {
+                        CastSessionState.PLAYING, CastSessionState.BUFFERING -> session.pause()
+                        CastSessionState.PAUSED, CastSessionState.CONNECTED, CastSessionState.IDLE -> session.play()
+                        else -> session.play()
+                    }
+                } catch (e: Exception) {
+                    Log.e(TAG, "playPause error: ${e.message}")
                 }
             }
         }
@@ -130,6 +139,26 @@ class CastControllerFragment : Fragment() {
 
         prevBtn.setOnClickListener { navigateEpisode(-1) }
         nextBtn.setOnClickListener { navigateEpisode(1) }
+
+        fun seekRelative(deltaMs: Long) {
+            val target = (currentPositionMs + deltaMs).coerceAtLeast(0L).let { pos ->
+                if (currentDurationMs > 0L) pos.coerceAtMost(currentDurationMs) else pos
+            }
+            currentPositionMs = target
+            positionView.text = formatTime(target)
+            if (currentDurationMs > 0L) {
+                seekBar.progress = ((target * 1000) / currentDurationMs).toInt()
+            }
+            viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
+                try {
+                    CastSessionManager.activeSession.value?.seek(target)
+                } catch (e: Exception) {
+                    Log.e(TAG, "seekRelative error: ${e.message}")
+                }
+            }
+        }
+        rewind15Btn.setOnClickListener { seekRelative(-15_000L) }
+        forward30Btn.setOnClickListener { seekRelative(30_000L) }
 
         seekBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
@@ -198,6 +227,18 @@ class CastControllerFragment : Fragment() {
         sessionListener = object : CastSessionListener {
             override fun onPositionChanged(positionMs: Long) {
                 currentPositionMs = positionMs
+                // Persist watch progress to Continue Watching every ~5s
+                val now = System.currentTimeMillis()
+                if (positionMs > 0L && currentDurationMs > 0L && now - lastSavedProgressTimeMs >= 5_000L) {
+                    lastSavedProgressTimeMs = now
+                    CastSessionManager.castEpisodeContext.value?.currentEpisode?.id?.let { epId ->
+                        runCatching {
+                            com.lagradost.cloudstream3.utils.DataStoreHelper.setViewPos(
+                                epId, positionMs, currentDurationMs
+                            )
+                        }
+                    }
+                }
                 activity?.runOnUiThread {
                     if (!isSeeking && currentDurationMs > 0) {
                         positionView.text = formatTime(positionMs)

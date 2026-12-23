@@ -19,13 +19,16 @@ import com.lagradost.cloudstream3.utils.ApkInstaller
 import com.lagradost.cloudstream3.utils.AppContextUtils.createNotificationChannel
 import com.lagradost.cloudstream3.utils.Coroutines.ioSafe
 import com.lagradost.cloudstream3.utils.UIHelper.colorFromAttribute
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.roundToInt
 
 class PackageInstallerService : Service() {
     private var installer: ApkInstaller? = null
+    private var installFinishedDeferred: CompletableDeferred<Boolean>? = null
 
     private val baseNotification by lazy {
         val intent = Intent(this, MainActivity::class.java)
@@ -82,16 +85,20 @@ class PackageInstallerService : Service() {
 
                 val body = app.get(url).body
                 val inputStream = body.byteStream()
-                installer = ApkInstaller(this)
+                val deferred = CompletableDeferred<Boolean>()
+                installFinishedDeferred = deferred
+                installer = ApkInstaller(this) { success ->
+                    deferred.complete(success)
+                }
                 val totalSize = body.contentLength()
-                var currentSize = 0
+                var currentSize = 0L
 
-                installer?.installApk(this, inputStream, totalSize, {
-                    currentSize += it
-                    // Prevent div 0
-                    if (totalSize == 0L) return@installApk
+                installer?.installApk(this, inputStream, totalSize, { bytes ->
+                    currentSize += bytes
+                    // Guard against unknown/chunked content-length (-1L) or 0L
+                    if (totalSize <= 0L) return@installApk
 
-                    val percentage = currentSize / totalSize.toFloat()
+                    val percentage = (currentSize.toFloat() / totalSize.toFloat()).coerceIn(0f, 1f)
                     updateNotificationProgress(
                         percentage,
                         ApkInstaller.InstallProgressStatus.Downloading
@@ -146,11 +153,16 @@ class PackageInstallerService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val url = intent?.getStringExtra(EXTRA_URL) ?: return START_NOT_STICKY
         ioSafe {
-            downloadUpdate(url)
-            // Close the service after the update is done
-            // If no sleep then the install prompt may not appear and the notification
-            // will disappear instantly
-            delay(10_000)
+            val started = downloadUpdate(url)
+            if (started) {
+                // Keep the service & broadcast receiver alive while the user interacts with
+                // the system install confirmation prompt (up to 2 minutes safety timeout).
+                withTimeoutOrNull(120_000L) {
+                    installFinishedDeferred?.await()
+                }
+            } else {
+                delay(2_000L)
+            }
             this@PackageInstallerService.stopSelf()
         }
         return START_NOT_STICKY

@@ -528,18 +528,23 @@ class SearchFragment : Fragment() {
             }
         }
 
-        observe(searchViewModel.lastResolvedProvider) { providerName ->
-            if (!isLayout(TV) || providerName.isNullOrBlank()) return@observe
-            val masterRv = binding?.searchMasterRecycler ?: return@observe
-            val adapter = masterRv.adapter as? ParentItemAdapter ?: return@observe
-            val pos = adapter.getItemCount().let { count ->
-                (0 until count).firstOrNull { idx ->
-                    adapter.getItemOrNull(idx)?.list?.name == providerName
+        fun focusResolvedRow(masterRv: RecyclerView, pos: Int, attemptsLeft: Int = 5) {
+            val vh = masterRv.findViewHolderForAdapterPosition(pos)
+            if (vh == null) {
+                if (attemptsLeft > 0) {
+                    masterRv.postDelayed({ focusResolvedRow(masterRv, pos, attemptsLeft - 1) }, 60L)
                 }
-            } ?: return@observe
-            masterRv.post {
-                val vh = masterRv.findViewHolderForAdapterPosition(pos)
-                vh?.itemView?.findViewById<RecyclerView>(R.id.home_child_recyclerview)?.requestFocus()
+                return
+            }
+            if (!isLayout(TV)) return
+            val childRv = vh.itemView.findViewById<RecyclerView>(R.id.home_child_recyclerview)
+            val firstCard = childRv?.findViewHolderForAdapterPosition(0)?.itemView ?: childRv?.getChildAt(0)
+            if (firstCard != null) {
+                firstCard.requestFocus()
+            } else if (attemptsLeft > 0) {
+                masterRv.postDelayed({ focusResolvedRow(masterRv, pos, attemptsLeft - 1) }, 60L)
+            } else {
+                childRv?.requestFocus() ?: vh.itemView.requestFocus()
             }
         }
 
@@ -548,7 +553,8 @@ class SearchFragment : Fragment() {
             try {
                 // https://stackoverflow.com/questions/6866238/concurrent-modification-exception-adding-to-an-arraylist
                 listLock.lock()
-                (binding?.searchMasterRecycler?.adapter as ParentItemAdapter?)?.apply {
+                val masterRv = binding?.searchMasterRecycler
+                (masterRv?.adapter as ParentItemAdapter?)?.apply {
                     val newItems = list.mapNotNull { ongoing ->
                         val dataList = ongoing.value.list
                         val dataListFiltered =
@@ -567,11 +573,19 @@ class SearchFragment : Fragment() {
                         )
                     }
 
-                    submitList(newItems)
-                    if (shouldAutoFocusFirstResultOnTv && newItems.isNotEmpty()) {
-                        shouldAutoFocusFirstResultOnTv = false
-                        binding?.searchMasterRecycler?.post {
-                            binding?.searchMasterRecycler?.requestFocus()
+                    val resolvedProvider = searchViewModel.consumePendingLazyFocusProvider()
+                    val resolvedPos = if (resolvedProvider != null) {
+                        newItems.indexOfFirst { it.list.name == resolvedProvider }
+                    } else -1
+
+                    submitList(newItems) {
+                        if (resolvedPos >= 0) {
+                            shouldAutoFocusFirstResultOnTv = false
+                            masterRv.scrollToPosition(resolvedPos)
+                            masterRv.post { focusResolvedRow(masterRv, resolvedPos) }
+                        } else if (shouldAutoFocusFirstResultOnTv && newItems.isNotEmpty()) {
+                            shouldAutoFocusFirstResultOnTv = false
+                            masterRv.post { masterRv.requestFocus() }
                         }
                     }
                 }

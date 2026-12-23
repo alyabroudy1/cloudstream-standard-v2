@@ -62,6 +62,10 @@ class DlnaCastSession(
     private var currentStreamId: String? = null
     private var lastLoadedPayload: CastMediaPayload? = null
     private var relaySeekOffsetMs: Long = 0L
+    @Volatile
+    private var lastKnownPositionMs: Long = 0L
+    @Volatile
+    private var softPausedPositionMs: Long = -1L
 
     private val _state = MutableStateFlow(CastSessionState.IDLE)
     override val state: StateFlow<CastSessionState> = _state
@@ -129,6 +133,8 @@ class DlnaCastSession(
         currentStreamId = payload.metadata["relayStreamId"]
         lastLoadedPayload = payload
         relaySeekOffsetMs = 0L
+        lastKnownPositionMs = 0L
+        softPausedPositionMs = -1L
 
         val mediaUrl = payload.url
         val mimeType = payload.mimeType
@@ -188,20 +194,77 @@ class DlnaCastSession(
     // ── Transport Controls ───────────────────────────────────────────
 
     override suspend fun play() {
-        withRetry { soapAction("Play", "<InstanceID>0</InstanceID><Speed>1</Speed>") }
-        updateState(CastSessionState.PLAYING)
+        // If we soft-paused an HLS stream (because Samsung TV returned 701 on Pause),
+        // resume by reloading the sliced playlist at softPausedPositionMs.
+        val resumeMs = softPausedPositionMs
+        if (resumeMs >= 0L && lastLoadedPayload?.url?.contains(".m3u8") == true) {
+            softPausedPositionMs = -1L
+            seekHlsViaRelay(resumeMs)
+            updateState(CastSessionState.PLAYING)
+            return
+        }
+        try {
+            withRetry { soapActionChecked("Play", "<InstanceID>0</InstanceID><Speed>1</Speed>") }
+            updateState(CastSessionState.PLAYING)
+        } catch (e: Exception) {
+            Log.e(TAG, "DLNA Play failed: ${e.message}")
+            runCatching { pollTransportState() }
+        }
     }
 
     override suspend fun pause() {
-        withRetry { soapAction("Pause", "<InstanceID>0</InstanceID>") }
-        updateState(CastSessionState.PAUSED)
+        try {
+            withRetry { soapActionChecked("Pause", "<InstanceID>0</InstanceID>") }
+            softPausedPositionMs = -1L
+            updateState(CastSessionState.PAUSED)
+        } catch (e: Exception) {
+            // Samsung Tizen DLNA returns 701 (Transition not available) on Pause for raw .m3u8.
+            // Soft-pause by saving current position and stopping; Play() will resume via ?startSec=.
+            val is701 = e.message?.contains("701") == true
+            if (is701 && lastLoadedPayload?.url?.contains(".m3u8") == true) {
+                softPausedPositionMs = lastKnownPositionMs.coerceAtLeast(0L)
+                Log.i(TAG, "Samsung DLNA returned 701 on Pause — soft-pausing HLS at ${formatTime(softPausedPositionMs)}")
+                runCatching { soapAction("Stop", "<InstanceID>0</InstanceID>") }
+                updateState(CastSessionState.PAUSED)
+            } else {
+                Log.e(TAG, "DLNA Pause failed: ${e.message}")
+                runCatching { pollTransportState() }
+            }
+        }
     }
 
     override suspend fun stop() {
         pollJob?.cancel()
         seekJob?.cancel()
+        softPausedPositionMs = -1L
         withRetry { soapAction("Stop", "<InstanceID>0</InstanceID>") }
         updateState(CastSessionState.CONNECTED)
+    }
+
+    private suspend fun seekHlsViaRelay(clampedMs: Long) {
+        val payload = lastLoadedPayload ?: return
+        val baseUrl = payload.url.substringBefore("?")
+        val startSec = clampedMs / 1000L
+        val seekedUrl = if (startSec > 0L) "$baseUrl?startSec=$startSec" else baseUrl
+        val durationMs = currentStreamId?.let { relay.getStreamDurationMs(it) } ?: -1L
+        val didl = buildDidlMetadata(
+            title = payload.title ?: "CloudStream",
+            mimeType = payload.mimeType,
+            url = seekedUrl,
+            durationMs = durationMs
+        )
+        relaySeekOffsetMs = clampedMs
+        lastKnownPositionMs = clampedMs
+        soapAction(
+            "SetAVTransportURI",
+            """
+            <InstanceID>0</InstanceID>
+            <CurrentURI>${escapeXml(seekedUrl)}</CurrentURI>
+            <CurrentURIMetaData>${escapeXml(didl)}</CurrentURIMetaData>
+            """.trimIndent()
+        )
+        soapAction("Play", "<InstanceID>0</InstanceID><Speed>1</Speed>")
+        Log.d(TAG, "HLS relay-slice load at ${startSec}s (${formatTime(clampedMs)})")
     }
 
     override suspend fun seek(positionMs: Long) {
@@ -213,32 +276,11 @@ class DlnaCastSession(
             delay(250)
 
             val payload = lastLoadedPayload
-            // Samsung/Tizen DLNA MediaRenderers do not support native AVTransport:Seek on raw
-            // HLS (.m3u8) playlists (either rejecting or silently ignoring Seek). For relayed
-            // .m3u8 streams, slice the VOD playlist at ?startSec= and reload via SetAVTransportURI.
             if (payload != null && payload.url.contains(".m3u8")) {
+                softPausedPositionMs = -1L
                 try {
-                    val baseUrl = payload.url.substringBefore("?")
-                    val startSec = clampedMs / 1000L
-                    val seekedUrl = if (startSec > 0L) "$baseUrl?startSec=$startSec" else baseUrl
-                    val durationMs = currentStreamId?.let { relay.getStreamDurationMs(it) } ?: -1L
-                    val didl = buildDidlMetadata(
-                        title = payload.title ?: "CloudStream",
-                        mimeType = payload.mimeType,
-                        url = seekedUrl,
-                        durationMs = durationMs
-                    )
-                    relaySeekOffsetMs = clampedMs
-                    soapAction(
-                        "SetAVTransportURI",
-                        """
-                        <InstanceID>0</InstanceID>
-                        <CurrentURI>${escapeXml(seekedUrl)}</CurrentURI>
-                        <CurrentURIMetaData>${escapeXml(didl)}</CurrentURIMetaData>
-                        """.trimIndent()
-                    )
-                    soapAction("Play", "<InstanceID>0</InstanceID><Speed>1</Speed>")
-                    Log.d(TAG, "HLS relay-slice seek succeeded at ${startSec}s ($target)")
+                    seekHlsViaRelay(clampedMs)
+                    updateState(CastSessionState.PLAYING)
                 } catch (e: Exception) {
                     Log.e(TAG, "HLS relay-slice seek failed at $target: ${e.message}")
                 }
@@ -330,6 +372,9 @@ class DlnaCastSession(
     }
 
     private suspend fun pollTransportState() {
+        // While soft-paused (stopped on TV waiting for Play() to resume at softPausedPositionMs),
+        // keep UI state as PAUSED instead of letting STOPPED overwrite it.
+        if (softPausedPositionMs >= 0L) return
         val info = getTransportInfo()
         val newState = when {
             info.contains("PLAYING") -> CastSessionState.PLAYING
@@ -355,8 +400,13 @@ class DlnaCastSession(
         } else {
             rawDuration
         }
-        if (rawPosition >= 0) {
+        if (softPausedPositionMs >= 0L) {
+            synchronized(listeners) {
+                listeners.forEach { it.onPositionChanged(softPausedPositionMs) }
+            }
+        } else if (rawPosition >= 0) {
             val effectivePosition = rawPosition + relaySeekOffsetMs
+            lastKnownPositionMs = effectivePosition
             synchronized(listeners) {
                 listeners.forEach { it.onPositionChanged(effectivePosition) }
             }
@@ -400,13 +450,21 @@ class DlnaCastSession(
     }
 
     /**
+     * Send a SOAP action to the AVTransport service (throws on HTTP error so [withRetry] works).
+     */
+    private suspend fun soapActionChecked(action: String, body: String): String {
+        return soapActionOnUrl(controlUrl!!, SOAP_NS, action, body, throwOnError = true)
+    }
+
+    /**
      * Send a SOAP action to any UPnP service URL.
      */
     private suspend fun soapActionOnUrl(
         url: String,
         serviceNs: String,
         action: String,
-        body: String
+        body: String,
+        throwOnError: Boolean = false
     ): String = withContext(Dispatchers.IO) {
         val soapEnvelope = """
             <?xml version="1.0" encoding="utf-8"?>
@@ -438,7 +496,10 @@ class DlnaCastSession(
         }
 
         if (responseCode !in 200..299) {
-            Log.w(TAG, "SOAP $action returned $responseCode: ${response.take(200)}")
+            Log.w(TAG, "SOAP $action returned $responseCode: ${response.take(600)}")
+            if (throwOnError) {
+                throw java.io.IOException("SOAP $action failed ($responseCode): ${response.take(300)}")
+            }
         }
 
         response

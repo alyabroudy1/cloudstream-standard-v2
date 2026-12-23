@@ -106,6 +106,10 @@ abstract class BaseAdapter<
         mDiffer.submitList(list?.let { CopyOnWriteArrayList(it) })
     }
 
+    open fun submitList(list: List<T>?, commitCallback: Runnable?) {
+        mDiffer.submitList(list?.let { CopyOnWriteArrayList(it) }, commitCallback)
+    }
+
     override fun getItemCount(): Int {
         return mDiffer.currentList.size + footers + headers
     }

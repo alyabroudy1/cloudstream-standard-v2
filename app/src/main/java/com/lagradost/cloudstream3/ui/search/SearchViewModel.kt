@@ -67,6 +67,15 @@ class SearchViewModel : ViewModel() {
     private val _lastResolvedProvider: MutableLiveData<String?> = MutableLiveData()
     val lastResolvedProvider: LiveData<String?> get() = _lastResolvedProvider
 
+    /**
+     * One-shot target provider name set ONLY when a user clicks a lazy placeholder and it
+     * resolves with real items. Consumed by SearchFragment / QuickSearchFragment after
+     * DiffUtil commits so the list scrolls to the resolved row and restores TV focus there.
+     */
+    private val pendingLazyFocusProvider = java.util.concurrent.atomic.AtomicReference<String?>(null)
+
+    fun consumePendingLazyFocusProvider(): String? = pendingLazyFocusProvider.getAndSet(null)
+
     private val _currentHistory: MutableLiveData<List<SearchHistoryItem>> = MutableLiveData()
     val currentHistory: LiveData<List<SearchHistoryItem>> get() = _currentHistory
 
@@ -144,6 +153,7 @@ class SearchViewModel : ViewModel() {
         currentSearchIndex++
         onGoingSearch?.cancel()
         cancelActiveLazyJobs()
+        pendingLazyFocusProvider.set(null)
         synchronized(searchMapLock) {
             expandableSearches.clear()
             lazyProviders.clear()
@@ -166,6 +176,7 @@ class SearchViewModel : ViewModel() {
         currentSearchIndex++
         onGoingSearch?.cancel()
         cancelActiveLazyJobs()
+        pendingLazyFocusProvider.set(null)
         onGoingSearch = search(query, providersActive, ignoreSettings, isQuickSearch)
     }
 
@@ -414,10 +425,11 @@ class SearchViewModel : ViewModel() {
                     }
 
                     val snapshot = snapshotCurrentSearch()
-                    _currentSearch.postValue(snapshot)
                     if (resolvedItems.isNotEmpty()) {
+                        pendingLazyFocusProvider.set(providerName)
                         _lastResolvedProvider.postValue(providerName)
                     }
+                    _currentSearch.postValue(snapshot)
                     _searchResponse.postValue(Resource.Success(bundleSearch(snapshot)))
                 }
             } finally {

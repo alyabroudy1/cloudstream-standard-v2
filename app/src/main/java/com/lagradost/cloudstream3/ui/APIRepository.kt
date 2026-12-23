@@ -204,15 +204,55 @@ class APIRepository(val api: MainAPI) {
         isCasting: Boolean,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
+        fallbackPageUrl: String? = null,
     ): Boolean {
         if (isInvalidData(data)) return false // this makes providers cleaner
-        return try {
+        val emittedLinks = java.util.concurrent.atomic.AtomicInteger(0)
+        val wrappedCallback: (ExtractorLink) -> Unit = { link ->
+            emittedLinks.incrementAndGet()
+            callback(link)
+        }
+        val nativeResult = try {
             withTimeout(getTimeout(api.loadLinksTimeoutMs)) {
-                api.loadLinks(data, isCasting, subtitleCallback, callback)
+                api.loadLinks(data, isCasting, subtitleCallback, wrappedCallback)
             }
         } catch (throwable: Throwable) {
             logError(throwable)
-            return false
+            false
         }
+
+        // Fast path: provider succeeded normally — zero overhead, zero behavior change.
+        if (emittedLinks.get() > 0) {
+            return nativeResult
+        }
+
+        // Tier 2 Self-Healing Fallback: if the provider's native parser returned 0 links
+        // (e.g. site changed HTML/JS), automatically try headless sniffing + generic
+        // embed/iframe discovery via CloudStream's built-in extractors.
+        val candidateUrl = when {
+            data.trim().startsWith("http://", ignoreCase = true) ||
+                data.trim().startsWith("https://", ignoreCase = true) -> data.trim()
+            !fallbackPageUrl.isNullOrBlank() &&
+                (fallbackPageUrl.trim().startsWith("http://", ignoreCase = true) ||
+                    fallbackPageUrl.trim().startsWith("https://", ignoreCase = true)) -> fallbackPageUrl.trim()
+            else -> null
+        }
+
+        if (candidateUrl != null) {
+            val healed = try {
+                com.lagradost.cloudstream3.ui.browser.healing.SelfHealingLinkPipeline.resolveFallbackLinks(
+                    pageUrl = candidateUrl,
+                    providerName = api.name,
+                    subtitleCallback = subtitleCallback,
+                    callback = wrappedCallback,
+                )
+            } catch (throwable: Throwable) {
+                logError(throwable)
+                false
+            }
+            if (healed) return true
+        }
+
+        return nativeResult
     }
 }

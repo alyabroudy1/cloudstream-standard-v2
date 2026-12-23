@@ -91,6 +91,22 @@ class InAppUpdater {
             }
         }
 
+        private fun parseSemVer(raw: String?): Pair<String, Long>? {
+            if (raw.isNullOrBlank()) return null
+            val match = Regex("""(\d+)\.(\d+)\.(\d+)""").find(raw) ?: return null
+            val major = match.groupValues[1].toLongOrNull() ?: return null
+            val minor = match.groupValues[2].toLongOrNull() ?: return null
+            val patch = match.groupValues[3].toLongOrNull() ?: return null
+            return match.groupValues[0] to (major * 100_000_000L + minor * 10_000L + patch)
+        }
+
+        private fun GithubRelease.findApkAsset(): GithubAsset? {
+            return assets.firstOrNull {
+                it.contentType.equals("application/vnd.android.package-archive", ignoreCase = true) ||
+                    it.name.endsWith(".apk", ignoreCase = true)
+            }
+        }
+
         private suspend fun Activity.getReleaseUpdate(): Update {
             val url = "https://api.github.com/repos/$GITHUB_USER_NAME/$GITHUB_REPO/releases"
             val headers = mapOf("Accept" to "application/vnd.github.v3+json")
@@ -102,61 +118,36 @@ class InAppUpdater {
                     ).text
                 )
 
-            val versionRegex = Regex("""(.*?((\d+)\.(\d+)\.(\d+))\.apk)""")
-            val versionRegexLocal = Regex("""(.*?((\d+)\.(\d+)\.(\d+)).*)""")
-            /*
-            val releases = response.map { it.assets }.flatten()
-                .filter { it.content_type == "application/vnd.android.package-archive" }
-            val found =
-                releases.sortedWith(compareBy {
-                    versionRegex.find(it.name)?.groupValues?.get(2)
-                }).toList().lastOrNull()*/
-            val foundList =
-                response.filter { rel ->
-                    !rel.prerelease
-                }.sortedWith(compareBy { release ->
-                    release.assets.firstOrNull { it.contentType == "application/vnd.android.package-archive" }?.name?.let { it1 ->
-                            versionRegex.find(
-                                it1
-                            )?.groupValues?.let {
-                                it[3].toInt() * 100_000_000 + it[4].toInt() * 10_000 + it[5].toInt()
-                            }
-                        }
-                }).toList()
-            val found = foundList.lastOrNull()
-            val foundAsset = found?.assets?.getOrNull(0)
-            val currentVersion = packageName?.let {
-                packageManager.getPackageInfo(
-                    it,
-                    0
-                )
+            val candidateReleases = response
+                .filter { !it.prerelease && it.findApkAsset() != null }
+                .mapNotNull { release ->
+                    val apkAsset = release.findApkAsset() ?: return@mapNotNull null
+                    // Prefer version from APK filename, fall back to GitHub tag_name (e.g. v4.6.3)
+                    val versionInfo = parseSemVer(apkAsset.name) ?: parseSemVer(release.tagName)
+                        ?: return@mapNotNull null
+                    Triple(release, apkAsset, versionInfo)
+                }
+                .sortedBy { it.third.second }
+
+            val latest = candidateReleases.lastOrNull() ?: return Update(false, null, null, null, null)
+            val (foundRelease, foundAsset, remoteVersion) = latest
+            if (foundAsset.browserDownloadUrl.isBlank()) {
+                return Update(false, null, null, null, null)
             }
 
-            foundAsset?.name?.let { assetName ->
-                val foundVersion = versionRegex.find(assetName)
-                val shouldUpdate =
-                    if (foundAsset.browserDownloadUrl != "" && foundVersion != null) currentVersion?.versionName?.let { versionName ->
-                        versionRegexLocal.find(versionName)?.groupValues?.let {
-                            it[3].toInt() * 100_000_000 + it[4].toInt() * 10_000 + it[5].toInt()
-                        }
-                    }?.compareTo(
-                        foundVersion.groupValues.let {
-                            it[3].toInt() * 100_000_000 + it[4].toInt() * 10_000 + it[5].toInt()
-                        }
-                    )!! < 0 else false
-                return if (foundVersion != null) {
-                    Update(
-                        shouldUpdate,
-                        foundAsset.browserDownloadUrl,
-                        foundVersion.groupValues[2],
-                        found.body,
-                        found.nodeId
-                    )
-                } else {
-                    Update(false, null, null, null, null)
-                }
+            val currentVersion = packageName?.let {
+                packageManager.getPackageInfo(it, 0)
             }
-            return Update(false, null, null, null, null)
+            val localScore = parseSemVer(currentVersion?.versionName)?.second
+            val shouldUpdate = localScore != null && localScore < remoteVersion.second
+
+            return Update(
+                shouldUpdate = shouldUpdate,
+                updateURL = foundAsset.browserDownloadUrl,
+                updateVersion = remoteVersion.first,
+                changelog = foundRelease.body,
+                updateNodeId = foundRelease.nodeId
+            )
         }
 
         private suspend fun Activity.getPreReleaseUpdate(): Update {
@@ -167,13 +158,12 @@ class InAppUpdater {
             val response =
                 parseJson<List<GithubRelease>>(app.get(releaseUrl, headers = headers).text)
 
+            // GitHub returns releases newest-first, so pick firstOrNull (not lastOrNull).
             val found =
-                response.lastOrNull { rel ->
-                    rel.prerelease || rel.tagName == "pre-release"
+                response.firstOrNull { rel ->
+                    (rel.prerelease || rel.tagName == "pre-release") && rel.findApkAsset() != null
                 }
-            val foundAsset = found?.assets?.filter { it ->
-                it.contentType == "application/vnd.android.package-archive"
-            }?.getOrNull(0)
+            val foundAsset = found?.findApkAsset()
 
             val tagResponse =
                 parseJson<GithubTag>(app.get(tagUrl, headers = headers).text)
@@ -218,7 +208,7 @@ class InAppUpdater {
                     deleteFileOnExit(it)
                 }
 
-                val downloadedFile = File.createTempFile(appUpdateName, ".$appUpdateSuffix")
+                val downloadedFile = File.createTempFile(appUpdateName, ".$appUpdateSuffix", this.cacheDir)
                 val sink: BufferedSink = downloadedFile.sink().buffer()
 
                 updateLock.withLock {
@@ -228,6 +218,7 @@ class InAppUpdater {
                 }
                 return true
             } catch (e: Exception) {
+                logError(e)
                 return false
             }
         }
@@ -243,8 +234,9 @@ class InAppUpdater {
                     val installIntent = Intent(Intent.ACTION_VIEW).apply {
                         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                         addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                         putExtra(Intent.EXTRA_NOT_UNKNOWN_SOURCE, true)
-                        data = contentUri
+                        setDataAndType(contentUri, "application/vnd.android.package-archive")
                     }
                     context.startActivity(installIntent)
                 }
@@ -306,6 +298,23 @@ class InAppUpdater {
                             val context = this
                             builder.apply {
                                 setPositiveButton(R.string.update) { _, _ ->
+                                    // On Android 8+, guide user to "Install unknown apps" permission if disabled
+                                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O &&
+                                        !context.packageManager.canRequestPackageInstalls()
+                                    ) {
+                                        showToast("Please allow installing unknown apps, then tap Update again", Toast.LENGTH_LONG)
+                                        try {
+                                            val permIntent = Intent(
+                                                android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                                Uri.parse("package:${context.packageName}")
+                                            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                            context.startActivity(permIntent)
+                                        } catch (e: Exception) {
+                                            logError(e)
+                                        }
+                                        return@setPositiveButton
+                                    }
+
                                     // Forcefully start any delayed installations
                                     if (ApkInstaller.delayedInstaller?.startInstallation() == true) return@setPositiveButton
 

@@ -103,13 +103,25 @@
 
             <ImageButton
                 android:id="@+id/cast_controller_prev"
-                android:layout_width="48dp"
-                android:layout_height="48dp"
-                android:layout_marginEnd="16dp"
+                android:layout_width="44dp"
+                android:layout_height="44dp"
+                android:layout_marginEnd="8dp"
                 android:background="?attr/selectableItemBackgroundBorderless"
                 android:contentDescription="Previous episode"
                 android:src="@drawable/baseline_skip_previous_24"
                 android:tint="@android:color/white" />
+
+            <TextView
+                android:id="@+id/cast_controller_rewind_15"
+                android:layout_width="44dp"
+                android:layout_height="44dp"
+                android:layout_marginEnd="10dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:gravity="center"
+                android:text="-15s"
+                android:textColor="@android:color/white"
+                android:textSize="13sp"
+                android:textStyle="bold" />
 
             <ImageButton
                 android:id="@+id/cast_controller_play_pause"
@@ -120,11 +132,23 @@
                 android:src="@drawable/video_pause"
                 android:tint="@android:color/white" />
 
+            <TextView
+                android:id="@+id/cast_controller_forward_30"
+                android:layout_width="44dp"
+                android:layout_height="44dp"
+                android:layout_marginStart="10dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:gravity="center"
+                android:text="+30s"
+                android:textColor="@android:color/white"
+                android:textSize="13sp"
+                android:textStyle="bold" />
+
             <ImageButton
                 android:id="@+id/cast_controller_next"
-                android:layout_width="48dp"
-                android:layout_height="48dp"
-                android:layout_marginStart="16dp"
+                android:layout_width="44dp"
+                android:layout_height="44dp"
+                android:layout_marginStart="8dp"
                 android:background="?attr/selectableItemBackgroundBorderless"
                 android:contentDescription="Next episode"
                 android:src="@drawable/ic_baseline_skip_next_24"
@@ -132,9 +156,9 @@
 
             <ImageButton
                 android:id="@+id/cast_controller_stop"
-                android:layout_width="48dp"
-                android:layout_height="48dp"
-                android:layout_marginStart="24dp"
+                android:layout_width="44dp"
+                android:layout_height="44dp"
+                android:layout_marginStart="12dp"
                 android:background="?attr/selectableItemBackgroundBorderless"
                 android:contentDescription="Stop"
                 android:src="@drawable/baseline_stop_24"

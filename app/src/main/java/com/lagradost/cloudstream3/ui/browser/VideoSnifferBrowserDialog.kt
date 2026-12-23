@@ -109,6 +109,8 @@ class VideoSnifferBrowserDialog(
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
         private const val REDIRECT_TIMEOUT_SECONDS = 8
         private const val BOOKMARKS_KEY = "sniffer_browser_bookmarks"
+        private const val SITE_ADBLOCK_OFF_KEY = "sniffer_site_adblock_off"
+        private const val SITE_DESKTOP_ON_KEY = "sniffer_site_desktop_on"
         private const val SHORT_CLIP_BYTES = 1_500_000L // 1.5 MB threshold for sorting short/ad clips lower
 
         fun show(
@@ -222,6 +224,13 @@ class VideoSnifferBrowserDialog(
 
     @SuppressLint("SetJavaScriptEnabled")
     fun show() {
+        // Restore per-site AdBlock / Desktop UA preferences for the initial domain
+        val initialDomain = extractBaseDomain(SnifferUrlClassifier.extractHost(initialUrl))
+        if (initialDomain.isNotEmpty()) {
+            adBlockEnabled = !getSitePrefSet(SITE_ADBLOCK_OFF_KEY).contains(initialDomain)
+            desktopMode = getSitePrefSet(SITE_DESKTOP_ON_KEY).contains(initialDomain)
+        }
+
         // Subclass Dialog and override onBackPressed() so Android 13+/16 predictive swipe-back
         // gesture on phones AND hardware/remote Back buttons all follow the same smart Back flow
         // (navigate WebView back if possible, double-press Back to exit at the root page).
@@ -566,10 +575,14 @@ class VideoSnifferBrowserDialog(
             ).apply { marginEnd = dp(2) }
             setOnClickListener {
                 adBlockEnabled = !adBlockEnabled
+                val domain = extractBaseDomain(SnifferUrlClassifier.extractHost(currentPageUrl))
+                if (domain.isNotEmpty()) {
+                    updateSitePrefSet(SITE_ADBLOCK_OFF_KEY, domain, add = !adBlockEnabled)
+                }
                 refreshAdBlockButton()
                 Toast.makeText(
                     activity,
-                    if (adBlockEnabled) "AdBlock ON — reloading" else "AdBlock OFF — reloading",
+                    if (adBlockEnabled) "AdBlock ON — reloading" else "AdBlock OFF (saved for site) — reloading",
                     Toast.LENGTH_SHORT
                 ).show()
                 webView?.reload()
@@ -640,11 +653,15 @@ class VideoSnifferBrowserDialog(
                 }
                 2 -> {
                     desktopMode = !desktopMode
+                    val domain = extractBaseDomain(SnifferUrlClassifier.extractHost(currentPageUrl))
+                    if (domain.isNotEmpty()) {
+                        updateSitePrefSet(SITE_DESKTOP_ON_KEY, domain, add = desktopMode)
+                    }
                     webView?.settings?.userAgentString =
                         if (desktopMode) DESKTOP_USER_AGENT else MOBILE_USER_AGENT
                     Toast.makeText(
                         activity,
-                        if (desktopMode) "Desktop mode enabled" else "Mobile mode enabled",
+                        if (desktopMode) "Desktop mode enabled (saved for site)" else "Mobile mode enabled",
                         Toast.LENGTH_SHORT
                     ).show()
                     webView?.reload()
@@ -677,6 +694,17 @@ class VideoSnifferBrowserDialog(
             }
         }
         popup.show()
+    }
+
+    private fun getSitePrefSet(key: String): MutableSet<String> {
+        val raw = runCatching { getKey<Array<String>>(key) }.getOrNull() ?: emptyArray()
+        return raw.toMutableSet()
+    }
+
+    private fun updateSitePrefSet(key: String, domain: String, add: Boolean) {
+        val set = getSitePrefSet(key)
+        if (add) set.add(domain) else set.remove(domain)
+        runCatching { setKey(key, set.toTypedArray()) }
     }
 
     private fun loadBookmarks(): List<Pair<String, String>> {

@@ -105,6 +105,7 @@ class RepoLinkGenerator(
         ).loadLinks(
             current.data,
             isCasting = isCasting,
+            fallbackPageUrl = if (getAll()?.size == 1) page?.url else null,
             subtitleCallback = { file ->
                 Log.d(TAG, "Loaded SubtitleFile: $file")
                 val correctFile = PlayerSubtitleHelper.getSubtitleData(file)

@@ -73,42 +73,46 @@ class GoogleCastSession(
         }
 
         try {
-            val castContext = CastContext.getSharedInstance(ctx)
-            val sessionManager = castContext.sessionManager
+            // Google Cast SDK (CastContext, MediaRouter, SessionManager, RemoteMediaClient)
+            // strictly requires main-thread execution.
+            withContext(Dispatchers.Main.immediate) {
+                val castContext = CastContext.getSharedInstance(ctx)
+                val sessionManager = castContext.sessionManager
 
-            // Check if there's already an active Cast session
-            val existingSession = sessionManager.currentCastSession
-            if (existingSession != null && existingSession.isConnected) {
-                gmsCastSession = existingSession
-                remoteMediaClient = existingSession.remoteMediaClient
-                setupMediaCallback()
-                updateState(CastSessionState.CONNECTED)
-                Log.d(TAG, "Reusing existing Cast session for ${device.name}")
-                return
-            }
-
-            // Select the route and start a new session
-            val routeId = device.metadata["routeId"]
-            if (routeId != null) {
-                val mediaRouter = androidx.mediarouter.media.MediaRouter.getInstance(ctx)
-                val route = mediaRouter.routes.firstOrNull { it.id == routeId }
-                if (route != null) {
-                    // Start session via route selection
-                    connectViaRoute(sessionManager, route, ctx)
-                    return
+                // Check if there's already an active Cast session
+                val existingSession = sessionManager.currentCastSession
+                if (existingSession != null && existingSession.isConnected) {
+                    gmsCastSession = existingSession
+                    remoteMediaClient = existingSession.remoteMediaClient
+                    setupMediaCallback()
+                    updateState(CastSessionState.CONNECTED)
+                    Log.d(TAG, "Reusing existing Cast session for ${device.name}")
+                    return@withContext
                 }
-            }
 
-            // Fallback: try to connect via existing session manager
-            val session = sessionManager.currentCastSession
-            if (session != null) {
-                gmsCastSession = session
-                remoteMediaClient = session.remoteMediaClient
-                setupMediaCallback()
-                updateState(CastSessionState.CONNECTED)
-            } else {
-                updateState(CastSessionState.ERROR)
-                throw IllegalStateException("No Google Cast session available for ${device.name}")
+                // Select the route and start a new session
+                val routeId = device.metadata["routeId"]
+                if (routeId != null) {
+                    val mediaRouter = androidx.mediarouter.media.MediaRouter.getInstance(ctx)
+                    val route = mediaRouter.routes.firstOrNull { it.id == routeId }
+                    if (route != null) {
+                        // Start session via route selection
+                        connectViaRoute(sessionManager, route, ctx)
+                        return@withContext
+                    }
+                }
+
+                // Fallback: try to connect via existing session manager
+                val session = sessionManager.currentCastSession
+                if (session != null) {
+                    gmsCastSession = session
+                    remoteMediaClient = session.remoteMediaClient
+                    setupMediaCallback()
+                    updateState(CastSessionState.CONNECTED)
+                } else {
+                    updateState(CastSessionState.ERROR)
+                    throw IllegalStateException("No Google Cast session available for ${device.name}")
+                }
             }
         } catch (e: Exception) {
             Log.e(TAG, "Failed to connect to ${device.name}: ${e.message}")
@@ -170,20 +174,28 @@ class GoogleCastSession(
         mediaRouter.selectRoute(route)
 
         continuation.invokeOnCancellation {
-            sessionManager.removeSessionManagerListener(sessionManagerListener!!, GmsCastSession::class.java)
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                try {
+                    sessionManagerListener?.let {
+                        sessionManager.removeSessionManagerListener(it, GmsCastSession::class.java)
+                    }
+                } catch (_: Exception) {}
+            }
         }
     }
 
     override suspend fun disconnect() {
-        cleanup()
+        withContext(Dispatchers.Main.immediate) {
+            cleanup()
 
-        try {
-            val ctx = context ?: AcraApplication.context
-            if (ctx != null) {
-                val castContext = CastContext.getSharedInstance(ctx)
-                castContext.sessionManager.endCurrentSession(true)
-            }
-        } catch (_: Exception) { /* Best effort */ }
+            try {
+                val ctx = context ?: AcraApplication.context
+                if (ctx != null) {
+                    val castContext = CastContext.getSharedInstance(ctx)
+                    castContext.sessionManager.endCurrentSession(true)
+                }
+            } catch (_: Exception) { /* Best effort */ }
+        }
 
         // Clean up relay stream
         currentStreamId?.let { relay.unregisterStream(it) }
@@ -241,7 +253,9 @@ class GoogleCastSession(
             Log.d(TAG, " - MimeType: ${mediaInfo.contentType}")
             Log.d(TAG, " - StreamType: ${mediaInfo.streamType}")
 
-            client.load(requestData)
+            withContext(Dispatchers.Main.immediate) {
+                client.load(requestData)
+            }
             updateState(CastSessionState.PLAYING)
             Log.d(TAG, "Media loaded on ${device.name}: ${payload.url.take(80)}...")
         } catch (e: Exception) {
