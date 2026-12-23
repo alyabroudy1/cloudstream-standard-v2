@@ -26,10 +26,19 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.atomic.AtomicInteger
 
 
 data class ExpandableSearchList(
     var list: List<SearchResponse>, var currentPage: Int, var hasNext: Boolean,
+)
+
+data class SearchProgress(
+    val completed: Int,
+    val total: Int,
+    val hasResults: Boolean,
+    val isDone: Boolean,
 )
 
 const val SEARCH_HISTORY_KEY = "search_history"
@@ -40,6 +49,8 @@ const val LAZY_SEARCH_PREFIX = "lazy://"
 class SearchViewModel : ViewModel() {
     companion object {
         private const val EMIT_THROTTLE_MS = 160L
+        /** Cap per-provider wait during parallel search so one dead host never hangs the spinner. */
+        private const val PROVIDER_SEARCH_TIMEOUT_MS = 18_000L
     }
 
     private val _searchResponse: MutableLiveData<Resource<ExpandableSearchList>> =
@@ -49,6 +60,12 @@ class SearchViewModel : ViewModel() {
     private val _currentSearch: MutableLiveData<Map<String, ExpandableSearchList>> =
         MutableLiveData()
     val currentSearch: LiveData<Map<String, ExpandableSearchList>> get() = _currentSearch
+
+    private val _searchProgress: MutableLiveData<SearchProgress?> = MutableLiveData()
+    val searchProgress: LiveData<SearchProgress?> get() = _searchProgress
+
+    private val _lastResolvedProvider: MutableLiveData<String?> = MutableLiveData()
+    val lastResolvedProvider: LiveData<String?> get() = _lastResolvedProvider
 
     private val _currentHistory: MutableLiveData<List<SearchHistoryItem>> = MutableLiveData()
     val currentHistory: LiveData<List<SearchHistoryItem>> get() = _currentHistory
@@ -133,6 +150,7 @@ class SearchViewModel : ViewModel() {
         }
         _searchResponse.postValue(Resource.Success(ExpandableSearchList(emptyList(), 0, false)))
         _currentSearch.postValue(emptyMap())
+        _searchProgress.postValue(null)
     }
 
     fun reloadRepos() {
@@ -273,11 +291,18 @@ class SearchViewModel : ViewModel() {
             lastQuery = query
 
             withContext(Dispatchers.IO) {
-                repos.filter { a ->
+                val activeRepos = repos.filter { a ->
                     (ignoreSettings || (providersActive.isEmpty() || providersActive.contains(a.name))) &&
                         (!isQuickSearch || a.hasQuickSearch)
-                }.amap { a -> // Parallel
-                    val search = if (isQuickSearch) a.quickSearch(query) else a.search(query, 1)
+                }
+                val totalProviders = activeRepos.size
+                val completedProviders = AtomicInteger(0)
+                _searchProgress.postValue(SearchProgress(0, totalProviders, hasResults = false, isDone = totalProviders == 0))
+
+                activeRepos.amap { a -> // Parallel with per-provider timeout
+                    val search = withTimeoutOrNull(PROVIDER_SEARCH_TIMEOUT_MS) {
+                        if (isQuickSearch) a.quickSearch(query) else a.search(query, 1)
+                    }
                     if (currentSearchIndex != currentIndex) return@amap
                     if (search is Resource.Success) {
                         val searchValue = search.value
@@ -297,12 +322,20 @@ class SearchViewModel : ViewModel() {
                             postCurrentSearchSnapshot(force = false)
                         }
                     }
+                    val doneCount = completedProviders.incrementAndGet()
+                    val anyResults = synchronized(searchMapLock) { expandableSearches.isNotEmpty() }
+                    _searchProgress.postValue(
+                        SearchProgress(doneCount, totalProviders, hasResults = anyResults, isDone = false)
+                    )
                 }
 
                 if (currentSearchIndex != currentIndex) return@withContext
 
                 val finalSnapshot = snapshotCurrentSearch()
                 _currentSearch.postValue(finalSnapshot)
+                _searchProgress.postValue(
+                    SearchProgress(totalProviders, totalProviders, hasResults = finalSnapshot.isNotEmpty(), isDone = true)
+                )
                 _searchResponse.postValue(Resource.Success(bundleSearch(finalSnapshot)))
             }
         }
@@ -382,6 +415,9 @@ class SearchViewModel : ViewModel() {
 
                     val snapshot = snapshotCurrentSearch()
                     _currentSearch.postValue(snapshot)
+                    if (resolvedItems.isNotEmpty()) {
+                        _lastResolvedProvider.postValue(providerName)
+                    }
                     _searchResponse.postValue(Resource.Success(bundleSearch(snapshot)))
                 }
             } finally {

@@ -58,7 +58,10 @@ class DlnaCastSession(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val listeners = java.util.concurrent.CopyOnWriteArrayList<CastSessionListener>()
     private var pollJob: Job? = null
+    private var seekJob: Job? = null
     private var currentStreamId: String? = null
+    private var lastLoadedPayload: CastMediaPayload? = null
+    private var relaySeekOffsetMs: Long = 0L
 
     private val _state = MutableStateFlow(CastSessionState.IDLE)
     override val state: StateFlow<CastSessionState> = _state
@@ -96,6 +99,8 @@ class DlnaCastSession(
     override suspend fun disconnect() {
         pollJob?.cancel()
         pollJob = null
+        seekJob?.cancel()
+        seekJob = null
 
         try {
             if (controlUrl != null) {
@@ -120,8 +125,10 @@ class DlnaCastSession(
     override suspend fun loadMedia(payload: CastMediaPayload) {
         updateState(CastSessionState.LOADING)
 
-        // Track the relay stream ID for cleanup on disconnect
+        // Track the relay stream ID and payload for cleanup / relay-assisted HLS seek fallback
         currentStreamId = payload.metadata["relayStreamId"]
+        lastLoadedPayload = payload
+        relaySeekOffsetMs = 0L
 
         val mediaUrl = payload.url
         val mimeType = payload.mimeType
@@ -129,11 +136,15 @@ class DlnaCastSession(
         Log.d(TAG, "Loading media on ${device.name}: ${mediaUrl.take(80)}...")
 
         try {
+            // Compute duration for HLS VOD streams so Samsung TV enables remote & SOAP seeking
+            val durationMs = currentStreamId?.let { relay.getStreamDurationMs(it) } ?: -1L
+
             // Build DIDL-Lite metadata for the renderer
             val didlMetadata = buildDidlMetadata(
                 title = payload.title ?: "CloudStream",
                 mimeType = mimeType,
-                url = mediaUrl
+                url = mediaUrl,
+                durationMs = durationMs
             )
 
             // Set the transport URI
@@ -188,26 +199,87 @@ class DlnaCastSession(
 
     override suspend fun stop() {
         pollJob?.cancel()
+        seekJob?.cancel()
         withRetry { soapAction("Stop", "<InstanceID>0</InstanceID>") }
         updateState(CastSessionState.CONNECTED)
     }
 
     override suspend fun seek(positionMs: Long) {
-        val target = formatTime(positionMs)
-        withRetry {
-            soapAction(
-                "Seek",
-                "<InstanceID>0</InstanceID><Unit>REL_TIME</Unit><Target>$target</Target>"
-            )
+        val clampedMs = positionMs.coerceAtLeast(0L)
+        val target = formatTime(clampedMs)
+        seekJob?.cancel()
+        seekJob = scope.launch {
+            // Debounce rapid seekbar drags / repeated taps so TVs don't return SOAP 701
+            delay(250)
+
+            val payload = lastLoadedPayload
+            // Samsung/Tizen DLNA MediaRenderers do not support native AVTransport:Seek on raw
+            // HLS (.m3u8) playlists (either rejecting or silently ignoring Seek). For relayed
+            // .m3u8 streams, slice the VOD playlist at ?startSec= and reload via SetAVTransportURI.
+            if (payload != null && payload.url.contains(".m3u8")) {
+                try {
+                    val baseUrl = payload.url.substringBefore("?")
+                    val startSec = clampedMs / 1000L
+                    val seekedUrl = if (startSec > 0L) "$baseUrl?startSec=$startSec" else baseUrl
+                    val durationMs = currentStreamId?.let { relay.getStreamDurationMs(it) } ?: -1L
+                    val didl = buildDidlMetadata(
+                        title = payload.title ?: "CloudStream",
+                        mimeType = payload.mimeType,
+                        url = seekedUrl,
+                        durationMs = durationMs
+                    )
+                    relaySeekOffsetMs = clampedMs
+                    soapAction(
+                        "SetAVTransportURI",
+                        """
+                        <InstanceID>0</InstanceID>
+                        <CurrentURI>${escapeXml(seekedUrl)}</CurrentURI>
+                        <CurrentURIMetaData>${escapeXml(didl)}</CurrentURIMetaData>
+                        """.trimIndent()
+                    )
+                    soapAction("Play", "<InstanceID>0</InstanceID><Speed>1</Speed>")
+                    Log.d(TAG, "HLS relay-slice seek succeeded at ${startSec}s ($target)")
+                } catch (e: Exception) {
+                    Log.e(TAG, "HLS relay-slice seek failed at $target: ${e.message}")
+                }
+                return@launch
+            }
+
+            // Direct progressive video (.mp4 / .mkv): wait out TRANSITIONING then use native SOAP Seek
+            repeat(12) {
+                val transport = runCatching { getTransportInfo() }.getOrNull()
+                if (transport != "TRANSITIONING") return@repeat
+                delay(250)
+            }
+            try {
+                withRetry {
+                    soapAction(
+                        "Seek",
+                        "<InstanceID>0</InstanceID><Unit>REL_TIME</Unit><Target>$target</Target>"
+                    )
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "REL_TIME seek failed ($target), retrying with ABS_TIME: ${e.message}")
+                try {
+                    soapAction(
+                        "Seek",
+                        "<InstanceID>0</InstanceID><Unit>ABS_TIME</Unit><Target>$target</Target>"
+                    )
+                } catch (e2: Exception) {
+                    Log.e(TAG, "DLNA Seek failed for $target: ${e2.message}")
+                }
+            }
         }
     }
 
     override suspend fun setVolume(volume: Float) {
-        // Volume is on the RenderingControl service, not AVTransport
-        // We'd need the RenderingControl URL — skip for now if not available
-        val rcUrl = device.metadata["renderingControlUrl"]
-        if (rcUrl != null) {
-            val desiredVolume = (volume * 100).toInt().coerceIn(0, 100)
+        val rcUrl = device.metadata["renderingControlUrl"]?.takeIf { it.isNotBlank() }
+        if (rcUrl == null) {
+            Log.w(TAG, "setVolume skipped: no renderingControlUrl for ${device.name}")
+            return
+        }
+        val desiredVolume = (volume * 100).toInt().coerceIn(0, 100)
+        try {
             soapActionOnUrl(
                 rcUrl,
                 "urn:schemas-upnp-org:service:RenderingControl:1",
@@ -218,6 +290,9 @@ class DlnaCastSession(
                 <DesiredVolume>$desiredVolume</DesiredVolume>
                 """.trimIndent()
             )
+            Log.d(TAG, "SetVolume($desiredVolume) sent to ${device.name} ($rcUrl)")
+        } catch (e: Exception) {
+            Log.e(TAG, "SetVolume($desiredVolume) failed on $rcUrl: ${e.message}")
         }
     }
 
@@ -272,22 +347,29 @@ class DlnaCastSession(
     private suspend fun pollPosition() {
         val positionInfo = getPositionInfo()
         // Parse position from the response
-        val position = parseTimeFromResponse(positionInfo, "RelTime")
-        val duration = parseTimeFromResponse(positionInfo, "TrackDuration")
-        if (position >= 0) {
+        val rawPosition = parseTimeFromResponse(positionInfo, "RelTime")
+        val rawDuration = parseTimeFromResponse(positionInfo, "TrackDuration")
+        val knownDuration = currentStreamId?.let { relay.getStreamDurationMs(it) } ?: -1L
+        val effectiveDuration = if (knownDuration > 0 && (rawDuration <= 0 || relaySeekOffsetMs > 0L)) {
+            knownDuration
+        } else {
+            rawDuration
+        }
+        if (rawPosition >= 0) {
+            val effectivePosition = rawPosition + relaySeekOffsetMs
             synchronized(listeners) {
-                listeners.forEach { it.onPositionChanged(position) }
+                listeners.forEach { it.onPositionChanged(effectivePosition) }
             }
         }
-        if (duration > 0) {
+        if (effectiveDuration > 0) {
             synchronized(listeners) {
-                listeners.forEach { it.onDurationReceived(duration) }
+                listeners.forEach { it.onDurationReceived(effectiveDuration) }
             }
         }
     }
 
     private suspend fun pollVolume() {
-        val rcUrl = device.metadata["renderingControlUrl"] ?: return
+        val rcUrl = device.metadata["renderingControlUrl"]?.takeIf { it.isNotBlank() } ?: return
         try {
             val response = soapActionOnUrl(
                 rcUrl,
@@ -411,18 +493,26 @@ class DlnaCastSession(
     }
 
     /**
-     * Build DIDL-Lite metadata XML for the media.
+     * Build DIDL-Lite metadata XML for the media with DLNA time+byte seek flags (`DLNA.ORG_OP=11`)
+     * and duration attribute required by Samsung Smart TVs (Tizen) to enable forward/backward seeking.
      */
-    private fun buildDidlMetadata(title: String, mimeType: String, url: String): String {
-        val protocolInfo = "http-get:*:$mimeType:*"
+    private fun buildDidlMetadata(
+        title: String,
+        mimeType: String,
+        url: String,
+        durationMs: Long = -1L
+    ): String {
+        val protocolInfo = "http-get:*:$mimeType:${StreamRelayServer.DLNA_CONTENT_FEATURES}"
+        val durationAttr = if (durationMs > 0L) """ duration="${formatTime(durationMs)}"""" else ""
         return """
             <DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/"
                        xmlns:dc="http://purl.org/dc/elements/1.1/"
-                       xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/">
+                       xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/"
+                       xmlns:sec="http://www.sec.co.kr/">
                 <item id="0" parentID="-1" restricted="1">
                     <dc:title>${escapeXml(title)}</dc:title>
                     <upnp:class>object.item.videoItem</upnp:class>
-                    <res protocolInfo="$protocolInfo">${escapeXml(url)}</res>
+                    <res protocolInfo="$protocolInfo"$durationAttr>${escapeXml(url)}</res>
                 </item>
             </DIDL-Lite>
         """.trimIndent()

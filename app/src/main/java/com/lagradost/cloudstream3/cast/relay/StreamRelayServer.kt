@@ -44,6 +44,9 @@ class StreamRelayServer {
         private const val TAG = "StreamRelayServer"
         private const val DEFAULT_PORT = 48721
         private const val BUFFER_SIZE = 64 * 1024 // 64 KB chunks
+        /** Standard DLNA seekability flags: time-seek (1) + byte-range seek (1) enabled, streaming mode. */
+        const val DLNA_CONTENT_FEATURES =
+            "DLNA.ORG_OP=11;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
     }
 
     private var serverSocket: ServerSocket? = null
@@ -166,6 +169,45 @@ class StreamRelayServer {
     }
 
     /**
+     * Returns the known/computed duration in milliseconds for a registered stream (if available).
+     * For HLS VOD playlists, sums `#EXTINF` durations on first call and caches the result so
+     * both DIDL-Lite `<res duration="...">` and Samsung's `MediaInfo.sec: SEC_Duration=...;`
+     * header report the exact movie duration.
+     */
+    fun getStreamDurationMs(streamId: String): Long {
+        val relay = activeStreams[streamId] ?: return -1L
+        if (relay.durationMs > 0L) return relay.durationMs
+        if (relay.type != ExtractorLinkType.M3U8) return -1L
+        return try {
+            val conn = openConnection(relay.originalUrl, relay.headers)
+            conn.connect()
+            val playlist = conn.inputStream.bufferedReader().readText()
+            val mediaPlaylist = if (playlist.contains("#EXT-X-STREAM-INF")) {
+                val variantUrl = pickBestVariant(playlist, relay.originalUrl) ?: return -1L
+                val vConn = openConnection(variantUrl, relay.headers)
+                vConn.connect()
+                vConn.inputStream.bufferedReader().readText()
+            } else {
+                playlist
+            }
+            val ms = computeHlsDurationMs(mediaPlaylist)
+            if (ms > 0L) relay.durationMs = ms
+            ms
+        } catch (_: Exception) {
+            -1L
+        }
+    }
+
+    private fun computeHlsDurationMs(mediaPlaylist: String): Long {
+        var totalSeconds = 0.0
+        val extinf = Regex("""#EXTINF:\s*([0-9]+(?:\.[0-9]+)?)""")
+        for (m in extinf.findAll(mediaPlaylist)) {
+            totalSeconds += m.groupValues[1].toDoubleOrNull() ?: 0.0
+        }
+        return if (totalSeconds > 0.0) (totalSeconds * 1000.0).toLong() else -1L
+    }
+
+    /**
      * Remove a stream registration.
      */
     fun unregisterStream(streamId: String) {
@@ -220,11 +262,13 @@ class StreamRelayServer {
                 return
             }
 
+            val isHead = method.equals("HEAD", ignoreCase = true)
+
             // Route
             when {
-                path.startsWith("/relay/") -> handleRelayRequest(path, requestHeaders, output)
-                path.startsWith("/segment/") -> handleSegmentRequest(path, requestHeaders, output)
-                path.startsWith("/variant/") -> handleVariantRequest(path, requestHeaders, output)
+                path.startsWith("/relay/") -> handleRelayRequest(path, requestHeaders, output, isHead)
+                path.startsWith("/segment/") -> handleSegmentRequest(path, requestHeaders, output, isHead)
+                path.startsWith("/variant/") -> handleVariantRequest(path, requestHeaders, output, isHead)
                 else -> sendHttpResponse(output, 404, "Not Found", emptyMap(), null)
             }
         } catch (e: Exception) {
@@ -255,10 +299,22 @@ class StreamRelayServer {
     private fun handleRelayRequest(
         path: String,
         requestHeaders: Map<String, String>,
-        output: OutputStream
+        output: OutputStream,
+        isHead: Boolean = false
     ) {
-        // Path: /relay/{streamId}.ext
-        val streamId = path.substringAfter("/relay/").substringBefore(".")
+        // Path: /relay/{streamId}.ext or /relay/{streamId}.m3u8?startSec=120
+        val cleanPath = path.substringBefore("?")
+        val query = if (path.contains("?")) path.substringAfter("?") else ""
+        val streamId = cleanPath.substringAfter("/relay/").substringBefore(".")
+        val startSecFromQuery = Regex("""(?:^|&)startSec=([0-9]+(?:\.[0-9]+)?)""")
+            .find(query)?.groupValues?.get(1)?.toDoubleOrNull()
+        val timeSeekHeader = requestHeaders["TimeSeekRange.dlna.org"]
+            ?: requestHeaders["timeseekrange.dlna.org"]
+        val startSecFromHeader = timeSeekHeader?.let {
+            Regex("""npt=([0-9]+(?:\.[0-9]+)?)""", RegexOption.IGNORE_CASE)
+                .find(it)?.groupValues?.get(1)?.toDoubleOrNull()
+        }
+        val startSec = startSecFromQuery ?: startSecFromHeader ?: 0.0
 
         val relay = activeStreams[streamId]
         if (relay == null) {
@@ -269,13 +325,13 @@ class StreamRelayServer {
         try {
             when {
                 relay.type == ExtractorLinkType.VIDEO ->
-                    proxyDirect(output, relay, requestHeaders)
+                    proxyDirect(output, relay, requestHeaders, isHead)
                 relay.type == ExtractorLinkType.DASH ->
-                    proxyDashManifest(output, relay)
+                    proxyDashManifest(output, relay, isHead)
                 relay.type == ExtractorLinkType.M3U8 ->
-                    proxyHlsPlaylist(output, relay)
+                    proxyHlsPlaylist(output, relay, requestHeaders, isHead, startSec)
                 else ->
-                    proxyDirect(output, relay, requestHeaders)
+                    proxyDirect(output, relay, requestHeaders, isHead)
             }
         } catch (e: Exception) {
             Log.e(TAG, "Error handling relay request: ${e.message}")
@@ -292,7 +348,8 @@ class StreamRelayServer {
     private fun handleSegmentRequest(
         path: String,
         requestHeaders: Map<String, String>,
-        output: OutputStream
+        output: OutputStream,
+        isHead: Boolean = false
     ) {
         try {
             val streamId = path.substringAfter("/segment/").substringBefore("?")
@@ -308,7 +365,7 @@ class StreamRelayServer {
             }
 
             // Proxy the segment with the same headers as the main stream
-            proxyUrl(output, segmentUrl, relay.headers, requestHeaders)
+            proxyUrl(output, segmentUrl, relay.headers, requestHeaders, isHead)
         } catch (e: Exception) {
             Log.e(TAG, "Error handling segment request: ${e.message}")
             try {
@@ -327,7 +384,8 @@ class StreamRelayServer {
     private fun handleVariantRequest(
         path: String,
         @Suppress("UNUSED_PARAMETER") requestHeaders: Map<String, String>,
-        output: OutputStream
+        output: OutputStream,
+        isHead: Boolean = false
     ) {
         try {
             val streamId = path.substringAfter("/variant/").substringBefore("?")
@@ -352,15 +410,25 @@ class StreamRelayServer {
 
             // Rewrite as a media playlist (segments only, not nested variants)
             val rewritten = rewriteHlsMediaPlaylist(playlist, variantRelay, streamId)
+            val durMs = computeHlsDurationMs(playlist)
+            if (durMs > 0L) relay.durationMs = durMs
 
             val bytes = rewritten.toByteArray()
             val responseHeaders = mutableMapOf(
                 "Content-Type" to "application/vnd.apple.mpegurl",
                 "Access-Control-Allow-Origin" to "*",
+                "Accept-Ranges" to "bytes",
+                "transferMode.dlna.org" to "Streaming",
+                "contentFeatures.dlna.org" to DLNA_CONTENT_FEATURES,
                 "Content-Length" to bytes.size.toString()
             )
+            if (relay.durationMs > 0L) {
+                responseHeaders["MediaInfo.sec"] = "SEC_Duration=${relay.durationMs};"
+            }
             sendHttpResponseHeaders(output, 200, responseHeaders)
-            output.write(bytes)
+            if (!isHead) {
+                output.write(bytes)
+            }
             output.flush()
         } catch (e: Exception) {
             Log.e(TAG, "Error handling variant request: ${e.message}")
@@ -374,13 +442,20 @@ class StreamRelayServer {
 
     /**
      * Direct proxy: fetch from source with headers, pipe bytes to client.
-     * Supports HTTP Range requests for seeking.
+     * Supports HTTP Range requests and proper HEAD responses with DLNA seek headers
+     * (`Accept-Ranges`, `transferMode.dlna.org`, `contentFeatures.dlna.org`) for Samsung Smart TVs.
      */
     private fun proxyDirect(
         output: OutputStream,
         relay: RelayStream,
-        requestHeaders: Map<String, String>
+        requestHeaders: Map<String, String>,
+        isHead: Boolean = false
     ) {
+        if (isHead) {
+            proxyDirectHead(output, relay)
+            return
+        }
+
         val conn = openConnection(relay.originalUrl, relay.headers)
 
         // Forward Range header from the client (for seeking)
@@ -398,7 +473,10 @@ class StreamRelayServer {
         val responseHeaders = mutableMapOf<String, String>()
         responseHeaders["Content-Type"] = contentType
         conn.getHeaderField("Content-Range")?.let { responseHeaders["Content-Range"] = it }
-        conn.getHeaderField("Accept-Ranges")?.let { responseHeaders["Accept-Ranges"] = it }
+        val acceptRanges = conn.getHeaderField("Accept-Ranges")
+        responseHeaders["Accept-Ranges"] = acceptRanges ?: "bytes"
+        responseHeaders["transferMode.dlna.org"] = "Streaming"
+        responseHeaders["contentFeatures.dlna.org"] = DLNA_CONTENT_FEATURES
         responseHeaders["Access-Control-Allow-Origin"] = "*"
         if (contentLength >= 0) {
             responseHeaders["Content-Length"] = contentLength.toString()
@@ -414,9 +492,72 @@ class StreamRelayServer {
     }
 
     /**
+     * Responds cleanly to DLNA `HEAD` probes (Samsung TVs always send `HEAD` before playback
+     * to check `Content-Length`, `Accept-Ranges`, and `contentFeatures.dlna.org`).
+     * Falls back to a `Range: bytes=0-0` GET if upstream rejects HEAD (405/403).
+     */
+    private fun proxyDirectHead(output: OutputStream, relay: RelayStream) {
+        var contentType = relay.mimeType
+        var contentLength = -1L
+        var acceptRanges = "bytes"
+
+        var conn: HttpURLConnection? = null
+        try {
+            conn = openConnection(relay.originalUrl, relay.headers).apply {
+                requestMethod = "HEAD"
+            }
+            conn.connect()
+            if (conn.responseCode in 200..299) {
+                conn.contentType?.let { contentType = it }
+                contentLength = conn.contentLengthLong
+                conn.getHeaderField("Accept-Ranges")?.let { acceptRanges = it }
+            }
+        } catch (_: Exception) {
+        } finally {
+            try { conn?.disconnect() } catch (_: Exception) {}
+        }
+
+        // Fallback if upstream rejected HEAD or omitted Content-Length: probe total size via bytes=0-0
+        if (contentLength < 0L) {
+            var rangeConn: HttpURLConnection? = null
+            try {
+                rangeConn = openConnection(relay.originalUrl, relay.headers).apply {
+                    setRequestProperty("Range", "bytes=0-0")
+                }
+                rangeConn.connect()
+                rangeConn.contentType?.let { contentType = it }
+                val contentRange = rangeConn.getHeaderField("Content-Range")
+                val totalFromRange = contentRange?.substringAfter("/", "")?.trim()?.toLongOrNull()
+                if (totalFromRange != null && totalFromRange > 0L) {
+                    contentLength = totalFromRange
+                } else if (rangeConn.responseCode == 200 && rangeConn.contentLengthLong > 0L) {
+                    contentLength = rangeConn.contentLengthLong
+                }
+                rangeConn.getHeaderField("Accept-Ranges")?.let { acceptRanges = it }
+            } catch (_: Exception) {
+            } finally {
+                try { rangeConn?.disconnect() } catch (_: Exception) {}
+            }
+        }
+
+        val responseHeaders = mutableMapOf(
+            "Content-Type" to contentType,
+            "Accept-Ranges" to acceptRanges,
+            "transferMode.dlna.org" to "Streaming",
+            "contentFeatures.dlna.org" to DLNA_CONTENT_FEATURES,
+            "Access-Control-Allow-Origin" to "*"
+        )
+        if (contentLength >= 0L) {
+            responseHeaders["Content-Length"] = contentLength.toString()
+        }
+        sendHttpResponseHeaders(output, 200, responseHeaders)
+        output.flush()
+    }
+
+    /**
      * DASH manifest proxy: fetch MPD, rewrite segment BaseURLs to relay URLs.
      */
-    private fun proxyDashManifest(output: OutputStream, relay: RelayStream) {
+    private fun proxyDashManifest(output: OutputStream, relay: RelayStream, isHead: Boolean = false) {
         val conn = openConnection(relay.originalUrl, relay.headers)
         conn.connect()
 
@@ -427,32 +568,141 @@ class StreamRelayServer {
         val responseHeaders = mutableMapOf(
             "Content-Type" to "application/dash+xml",
             "Access-Control-Allow-Origin" to "*",
+            "Accept-Ranges" to "bytes",
+            "transferMode.dlna.org" to "Streaming",
+            "contentFeatures.dlna.org" to DLNA_CONTENT_FEATURES,
             "Content-Length" to bytes.size.toString()
         )
         sendHttpResponseHeaders(output, 200, responseHeaders)
-        output.write(bytes)
+        if (!isHead) {
+            output.write(bytes)
+        }
         output.flush()
     }
 
     /**
      * HLS playlist proxy: fetch m3u8, rewrite .ts segment URLs to relay URLs.
+     * Supports Samsung DLNA `TimeSeekRange.dlna.org`, `MediaInfo.sec`, `206 Partial Content`
+     * on `Range:` probes, and optional [startSec] slicing for relay-assisted seeking.
      */
-    private fun proxyHlsPlaylist(output: OutputStream, relay: RelayStream) {
+    private fun proxyHlsPlaylist(
+        output: OutputStream,
+        relay: RelayStream,
+        requestHeaders: Map<String, String>,
+        isHead: Boolean = false,
+        startSec: Double = 0.0
+    ) {
         val conn = openConnection(relay.originalUrl, relay.headers)
         conn.connect()
 
-        val playlist = conn.inputStream.bufferedReader().readText()
-        val rewritten = rewriteHlsPlaylist(playlist, relay)
+        val rawPlaylist = conn.inputStream.bufferedReader().readText()
+        val effectivePlaylist = if (startSec > 0.5 && !rawPlaylist.contains("#EXT-X-STREAM-INF")) {
+            sliceHlsMediaPlaylistFrom(rawPlaylist, startSec)
+        } else {
+            rawPlaylist
+        }
+        val rewritten = rewriteHlsPlaylist(effectivePlaylist, relay)
+        if (relay.durationMs <= 0L && !rawPlaylist.contains("#EXT-X-STREAM-INF")) {
+            val durMs = computeHlsDurationMs(rawPlaylist)
+            if (durMs > 0L) relay.durationMs = durMs
+        }
 
         val bytes = rewritten.toByteArray()
+        val totalLen = bytes.size
+        val rangeHeader = requestHeaders["Range"] ?: requestHeaders["range"]
+        val hasTimeSeek = requestHeaders.keys.any { it.equals("TimeSeekRange.dlna.org", ignoreCase = true) }
+
+        var statusCode = 200
+        var sliceStart = 0
+        var sliceEnd = (totalLen - 1).coerceAtLeast(0)
+
+        if (!isHead && rangeHeader != null && rangeHeader.startsWith("bytes=", ignoreCase = true) && totalLen > 0) {
+            val rangeSpec = rangeHeader.substringAfter("bytes=").substringBefore(",").trim()
+            val parts = rangeSpec.split("-")
+            val parsedStart = parts.getOrNull(0)?.toIntOrNull() ?: 0
+            val parsedEnd = parts.getOrNull(1)?.takeIf { it.isNotBlank() }?.toIntOrNull() ?: (totalLen - 1)
+            if (parsedStart in 0 until totalLen && parsedEnd >= parsedStart) {
+                sliceStart = parsedStart
+                sliceEnd = parsedEnd.coerceAtMost(totalLen - 1)
+                statusCode = 206
+            }
+        }
+
+        val responseLen = if (totalLen == 0) 0 else (sliceEnd - sliceStart + 1)
         val responseHeaders = mutableMapOf(
             "Content-Type" to "application/vnd.apple.mpegurl",
             "Access-Control-Allow-Origin" to "*",
-            "Content-Length" to bytes.size.toString()
+            "Accept-Ranges" to "bytes",
+            "transferMode.dlna.org" to "Streaming",
+            "contentFeatures.dlna.org" to DLNA_CONTENT_FEATURES,
+            "Content-Length" to (if (isHead) totalLen else responseLen).toString()
         )
-        sendHttpResponseHeaders(output, 200, responseHeaders)
-        output.write(bytes)
+        if (statusCode == 206) {
+            responseHeaders["Content-Range"] = "bytes $sliceStart-$sliceEnd/$totalLen"
+        }
+        if (relay.durationMs > 0L) {
+            val durSecStr = String.format(java.util.Locale.US, "%.3f", relay.durationMs / 1000.0)
+            val startSecStr = String.format(java.util.Locale.US, "%.3f", startSec.coerceAtLeast(0.0))
+            responseHeaders["MediaInfo.sec"] = "SEC_Duration=${relay.durationMs};"
+            if (hasTimeSeek || isHead) {
+                responseHeaders["TimeSeekRange.dlna.org"] = "npt=$startSecStr-$durSecStr/$durSecStr"
+            }
+        }
+        sendHttpResponseHeaders(output, statusCode, responseHeaders)
+        if (!isHead && responseLen > 0) {
+            output.write(bytes, sliceStart, responseLen)
+        }
         output.flush()
+    }
+
+    /**
+     * Slices an HLS VOD media playlist to start at [startSec] seconds by skipping earlier
+     * `#EXTINF` segments while preserving all header tags (`#EXTM3U`, `#EXT-X-VERSION`,
+     * `#EXT-X-TARGETDURATION`, `#EXT-X-KEY`, `#EXT-X-MAP`, `#EXT-X-PLAYLIST-TYPE`) and `#EXT-X-ENDLIST`.
+     */
+    private fun sliceHlsMediaPlaylistFrom(playlist: String, startSec: Double): String {
+        val lines = playlist.lines()
+        val header = mutableListOf<String>()
+        val keptSegments = mutableListOf<String>()
+        var elapsed = 0.0
+        var skipping = true
+        var i = 0
+        var passedFirstExtinf = false
+
+        while (i < lines.size) {
+            val line = lines[i]
+            if (line.startsWith("#EXTINF:")) {
+                passedFirstExtinf = true
+                val segDur = Regex("""#EXTINF:\s*([0-9]+(?:\.[0-9]+)?)""")
+                    .find(line)?.groupValues?.get(1)?.toDoubleOrNull() ?: 0.0
+                val urlLine = lines.getOrNull(i + 1)
+                if (skipping && elapsed + segDur < startSec) {
+                    elapsed += segDur
+                    i += if (urlLine != null && !urlLine.startsWith("#")) 2 else 1
+                    continue
+                }
+                skipping = false
+                keptSegments.add(line)
+                if (urlLine != null && !urlLine.startsWith("#")) {
+                    keptSegments.add(urlLine)
+                    i += 2
+                } else {
+                    i += 1
+                }
+            } else if (!passedFirstExtinf) {
+                header.add(line)
+                i++
+            } else {
+                if (!skipping || line.startsWith("#EXT-X-ENDLIST") || line.startsWith("#EXT-X-KEY")) {
+                    keptSegments.add(line)
+                }
+                i++
+            }
+        }
+        if (keptSegments.none { it.startsWith("#EXTINF:") }) {
+            return playlist
+        }
+        return (header + keptSegments).joinToString("\n")
     }
 
     /**
@@ -622,12 +872,14 @@ class StreamRelayServer {
         output: OutputStream,
         url: String,
         headers: Map<String, String>,
-        requestHeaders: Map<String, String>
+        requestHeaders: Map<String, String>,
+        isHead: Boolean = false
     ) {
         val conn = openConnection(url, headers)
+        if (isHead) conn.requestMethod = "HEAD"
 
         val rangeHeader = requestHeaders["Range"] ?: requestHeaders["range"]
-        if (rangeHeader != null) {
+        if (rangeHeader != null && !isHead) {
             conn.setRequestProperty("Range", rangeHeader)
         }
 
@@ -639,14 +891,18 @@ class StreamRelayServer {
         val responseHeaders = mutableMapOf<String, String>()
         conn.contentType?.let { responseHeaders["Content-Type"] = it }
         responseHeaders["Access-Control-Allow-Origin"] = "*"
+        responseHeaders["Accept-Ranges"] = conn.getHeaderField("Accept-Ranges") ?: "bytes"
+        responseHeaders["transferMode.dlna.org"] = "Streaming"
         conn.getHeaderField("Content-Range")?.let { responseHeaders["Content-Range"] = it }
         if (contentLength >= 0) {
             responseHeaders["Content-Length"] = contentLength.toString()
         }
 
         sendHttpResponseHeaders(output, responseCode, responseHeaders)
-        conn.inputStream.use { input ->
-            input.copyTo(output, BUFFER_SIZE)
+        if (!isHead) {
+            conn.inputStream.use { input ->
+                input.copyTo(output, BUFFER_SIZE)
+            }
         }
         output.flush()
     }
@@ -660,6 +916,7 @@ class StreamRelayServer {
     ) {
         val statusText = when (statusCode) {
             200 -> "OK"
+            204 -> "No Content"
             206 -> "Partial Content"
             404 -> "Not Found"
             500 -> "Internal Server Error"
@@ -788,9 +1045,16 @@ class StreamRelayServer {
     private fun rewriteHlsMediaPlaylist(playlist: String, relay: RelayStream, streamId: String): String {
         val localIp = getLocalIpAddress()
         val segmentBase = "http://$localIp:$port/segment/$streamId"
+        val isVod = playlist.contains("#EXT-X-ENDLIST")
+        val hasPlaylistType = playlist.contains("#EXT-X-PLAYLIST-TYPE:")
+        var injectedVod = false
 
         return playlist.lines().joinToString("\n") { line ->
             when {
+                line.startsWith("#EXTM3U") && isVod && !hasPlaylistType && !injectedVod -> {
+                    injectedVod = true
+                    "$line\n#EXT-X-PLAYLIST-TYPE:VOD"
+                }
                 line.startsWith("#") -> {
                     // Rewrite URI= in #EXT-X-MAP or #EXT-X-KEY tags
                     if (line.contains("URI=\"")) {
@@ -855,7 +1119,8 @@ data class RelayStream(
     val originalUrl: String,
     val headers: Map<String, String>,
     val mimeType: String,
-    val type: ExtractorLinkType
+    val type: ExtractorLinkType,
+    @Volatile var durationMs: Long = -1L
 ) {
     /**
      * The MIME type the device will see.

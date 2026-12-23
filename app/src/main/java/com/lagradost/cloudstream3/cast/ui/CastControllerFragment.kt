@@ -57,6 +57,7 @@ class CastControllerFragment : Fragment() {
     private var currentDurationMs = 0L
     private var currentPositionMs = 0L
     private var isSeeking = false
+    private var isAdjustingVolume = false
     private var sessionListener: CastSessionListener? = null
 
     override fun onCreateView(
@@ -153,11 +154,16 @@ class CastControllerFragment : Fragment() {
 
         volumeBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {}
-            override fun onStartTrackingTouch(sb: SeekBar?) {}
+            override fun onStartTrackingTouch(sb: SeekBar?) { isAdjustingVolume = true }
             override fun onStopTrackingTouch(sb: SeekBar?) {
+                isAdjustingVolume = false
                 val vol = (sb?.progress ?: 100) / 100f
                 viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
-                    CastSessionManager.activeSession.value?.setVolume(vol)
+                    try {
+                        CastSessionManager.activeSession.value?.setVolume(vol)
+                    } catch (e: Exception) {
+                        Log.e(TAG, "setVolume error: ${e.message}")
+                    }
                 }
             }
         })
@@ -209,7 +215,9 @@ class CastControllerFragment : Fragment() {
 
             override fun onVolumeChanged(volume: Float) {
                 activity?.runOnUiThread {
-                    volumeBar.progress = (volume * 100).toInt()
+                    if (!isAdjustingVolume) {
+                        volumeBar.progress = (volume * 100).toInt()
+                    }
                 }
             }
 

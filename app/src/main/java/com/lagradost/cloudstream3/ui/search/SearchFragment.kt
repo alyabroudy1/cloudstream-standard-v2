@@ -175,6 +175,7 @@ class SearchFragment : Fragment() {
 
     var selectedSearchTypes = mutableListOf<TvType>()
     var selectedApis = mutableSetOf<String>()
+    private var shouldAutoFocusFirstResultOnTv = false
 
     /**
      * Will filter all providers by preferred media and selectedSearchTypes.
@@ -422,6 +423,7 @@ class SearchFragment : Fragment() {
 
         binding?.mainSearch?.setOnQueryTextListener(object : SearchView.OnQueryTextListener {
             override fun onQueryTextSubmit(query: String): Boolean {
+                shouldAutoFocusFirstResultOnTv = isLayout(TV)
                 search(query)
 
                 binding?.mainSearch?.let {
@@ -510,6 +512,37 @@ class SearchFragment : Fragment() {
             }
         }
 
+        observe(searchViewModel.searchProgress) { progress ->
+            val statusTv = binding?.searchStatusText ?: return@observe
+            val hasQuery = !binding?.mainSearch?.query.isNullOrBlank()
+            if (progress == null || !hasQuery) {
+                statusTv.isVisible = false
+            } else if (!progress.isDone) {
+                statusTv.text = "Searching ${progress.completed}/${progress.total} providers..."
+                statusTv.isVisible = true
+            } else if (!progress.hasResults) {
+                statusTv.text = "No results found"
+                statusTv.isVisible = true
+            } else {
+                statusTv.isVisible = false
+            }
+        }
+
+        observe(searchViewModel.lastResolvedProvider) { providerName ->
+            if (!isLayout(TV) || providerName.isNullOrBlank()) return@observe
+            val masterRv = binding?.searchMasterRecycler ?: return@observe
+            val adapter = masterRv.adapter as? ParentItemAdapter ?: return@observe
+            val pos = adapter.getItemCount().let { count ->
+                (0 until count).firstOrNull { idx ->
+                    adapter.getItemOrNull(idx)?.list?.name == providerName
+                }
+            } ?: return@observe
+            masterRv.post {
+                val vh = masterRv.findViewHolderForAdapterPosition(pos)
+                vh?.itemView?.findViewById<RecyclerView>(R.id.home_child_recyclerview)?.requestFocus()
+            }
+        }
+
         val listLock = ReentrantLock()
         observe(searchViewModel.currentSearch) { list ->
             try {
@@ -535,6 +568,12 @@ class SearchFragment : Fragment() {
                     }
 
                     submitList(newItems)
+                    if (shouldAutoFocusFirstResultOnTv && newItems.isNotEmpty()) {
+                        shouldAutoFocusFirstResultOnTv = false
+                        binding?.searchMasterRecycler?.post {
+                            binding?.searchMasterRecycler?.requestFocus()
+                        }
+                    }
                 }
             } catch (e: Exception) {
                 logError(e)

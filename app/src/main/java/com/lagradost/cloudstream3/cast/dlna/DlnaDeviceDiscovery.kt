@@ -288,12 +288,13 @@ class DlnaDeviceDiscovery : DeviceDiscovery {
             val serviceType = getElementText(service, "serviceType")
             if (serviceType?.contains(serviceKeyword) == true) {
                 val controlUrl = getElementText(service, "controlURL") ?: return null
-                // Resolve relative URL against the device's base URL
-                return if (controlUrl.startsWith("http")) {
-                    controlUrl
-                } else {
+                // Resolve relative URL properly (handles both "/upnp/..." and "upnp/..." without leading slash)
+                return try {
+                    URL(URL(locationUrl), controlUrl.trim()).toString()
+                } catch (_: Exception) {
                     val base = URL(locationUrl)
-                    "${base.protocol}://${base.host}:${base.port.let { if (it == -1) 80 else it }}$controlUrl"
+                    val path = if (controlUrl.startsWith("/")) controlUrl else "/$controlUrl"
+                    "${base.protocol}://${base.host}:${base.port.let { if (it == -1) 80 else it }}$path"
                 }
             }
         }

@@ -46,6 +46,8 @@ import android.widget.Toast
 import androidx.fragment.app.FragmentActivity
 import androidx.navigation.NavController
 import androidx.navigation.fragment.NavHostFragment
+import com.lagradost.cloudstream3.AcraApplication.Companion.getKey
+import com.lagradost.cloudstream3.AcraApplication.Companion.setKey
 import com.lagradost.cloudstream3.R
 import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.USER_AGENT
@@ -55,6 +57,7 @@ import com.lagradost.cloudstream3.cast.CastDevice
 import com.lagradost.cloudstream3.cast.CastHeaderManager
 import com.lagradost.cloudstream3.cast.CastMediaPayload
 import com.lagradost.cloudstream3.cast.CastSessionManager
+import com.lagradost.cloudstream3.cast.CastSessionState
 import com.lagradost.cloudstream3.cast.CastSubtitle
 import com.lagradost.cloudstream3.ui.player.ExtractorLinkGenerator
 import com.lagradost.cloudstream3.ui.player.GeneratorPlayer
@@ -105,6 +108,8 @@ class VideoSnifferBrowserDialog(
         private const val DESKTOP_USER_AGENT =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
         private const val REDIRECT_TIMEOUT_SECONDS = 8
+        private const val BOOKMARKS_KEY = "sniffer_browser_bookmarks"
+        private const val SHORT_CLIP_BYTES = 1_500_000L // 1.5 MB threshold for sorting short/ad clips lower
 
         fun show(
             activity: FragmentActivity,
@@ -128,6 +133,7 @@ class VideoSnifferBrowserDialog(
         val headers: Map<String, String>,
         val referer: String,
         val isMaster: Boolean,
+        val contentLengthBytes: Long = -1L,
         val detectedAt: Long = System.currentTimeMillis()
     )
 
@@ -613,14 +619,17 @@ class VideoSnifferBrowserDialog(
     }
 
     private fun showOverflowMenu(anchor: View) {
+        val bookmarks = loadBookmarks()
         val popup = PopupMenu(activity, anchor)
         popup.menu.add(0, 1, 0, "Open in External Browser")
         popup.menu.add(0, 2, 1, if (desktopMode) "Switch to Mobile Site" else "Switch to Desktop Site")
-        popup.menu.add(0, 3, 2, "Clear Detected Videos (${capturedVideos.size})")
+        popup.menu.add(0, 5, 2, "Bookmark This Page")
+        popup.menu.add(0, 6, 3, "Bookmarks (${bookmarks.size})")
+        popup.menu.add(0, 3, 4, "Clear Detected Videos (${capturedVideos.size})")
         popup.menu.add(
             0,
             4,
-            3,
+            5,
             if (tvMouseController?.isAttached == true) "Hide TV Mouse Cursor" else "Show TV Mouse Cursor"
         )
         popup.setOnMenuItemClickListener { item ->
@@ -656,10 +665,68 @@ class VideoSnifferBrowserDialog(
                     }
                     true
                 }
+                5 -> {
+                    addCurrentPageBookmark()
+                    true
+                }
+                6 -> {
+                    showBookmarksDialog()
+                    true
+                }
                 else -> false
             }
         }
         popup.show()
+    }
+
+    private fun loadBookmarks(): List<Pair<String, String>> {
+        val raw = runCatching { getKey<Array<String>>(BOOKMARKS_KEY) }.getOrNull() ?: return emptyList()
+        return raw.mapNotNull { entry ->
+            val sep = entry.indexOf("|||")
+            if (sep <= 0) null else entry.substring(0, sep) to entry.substring(sep + 3)
+        }
+    }
+
+    private fun saveBookmarks(list: List<Pair<String, String>>) {
+        runCatching {
+            setKey(BOOKMARKS_KEY, list.map { "${it.first}|||${it.second}" }.toTypedArray())
+        }
+    }
+
+    private fun addCurrentPageBookmark() {
+        val url = currentPageUrl.takeIf { it.startsWith("http", ignoreCase = true) } ?: return
+        val title = webView?.title?.takeIf { it.isNotBlank() }
+            ?: SnifferUrlClassifier.extractHost(url).ifBlank { url }
+        val existing = loadBookmarks().toMutableList()
+        existing.removeAll { it.second == url }
+        existing.add(0, title to url)
+        saveBookmarks(existing.take(30))
+        Toast.makeText(activity, "Bookmarked: $title", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun showBookmarksDialog() {
+        val bookmarks = loadBookmarks()
+        if (bookmarks.isEmpty()) {
+            Toast.makeText(activity, "No bookmarks saved yet", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val labels = bookmarks.map { (title, url) ->
+            "$title\n${SnifferUrlClassifier.extractHost(url)}"
+        }.toTypedArray()
+
+        AlertDialog.Builder(activity)
+            .setTitle("Sniffer Bookmarks")
+            .setItems(labels) { _, which ->
+                val (_, targetUrl) = bookmarks.getOrNull(which) ?: return@setItems
+                approvedNavigationUrl = targetUrl
+                webView?.loadUrl(targetUrl)
+            }
+            .setNeutralButton("Clear All") { _, _ ->
+                saveBookmarks(emptyList())
+                Toast.makeText(activity, "Bookmarks cleared", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Close", null)
+            .show()
     }
 
     private fun buildVideoListPanel(): LinearLayout {
@@ -1327,6 +1394,11 @@ class VideoSnifferBrowserDialog(
         } else {
             capturedVideos.add(item)
             Log.i(TAG, "Captured video #${capturedVideos.size} [$badge $qualityLbl] ($source, ref=${referer.take(50)}): ${canonical.take(120)}")
+            // Lightweight async HEAD probe for progressive direct files (MP4/MKV/WEBM) to display file size
+            // without ever deleting items if HEAD fails or is unsupported.
+            if (!isHls) {
+                probeDirectVideoSize(item)
+            }
         }
 
         scope.launch {
@@ -1334,6 +1406,52 @@ class VideoSnifferBrowserDialog(
             if (isVideoListExpanded) {
                 refreshVideoListUi()
             }
+        }
+    }
+
+    private fun probeDirectVideoSize(video: CapturedVideo) {
+        scope.launch(Dispatchers.IO) {
+            var conn: java.net.HttpURLConnection? = null
+            try {
+                conn = (java.net.URL(video.url).openConnection() as? java.net.HttpURLConnection) ?: return@launch
+                conn.requestMethod = "HEAD"
+                conn.connectTimeout = 4000
+                conn.readTimeout = 4000
+                conn.instanceFollowRedirects = true
+                if (video.referer.isNotBlank()) conn.setRequestProperty("Referer", video.referer)
+                for ((k, v) in video.headers) {
+                    conn.setRequestProperty(k, v)
+                }
+                val code = conn.responseCode
+                if (code in 200..299) {
+                    val len = conn.contentLengthLong
+                    if (len > 0L) {
+                        val idx = capturedVideos.indexOfFirst { it.url == video.url }
+                        if (idx >= 0 && !isCleanedUp) {
+                            capturedVideos[idx] = capturedVideos[idx].copy(contentLengthBytes = len)
+                            withContext(Dispatchers.Main) {
+                                if (isVideoListExpanded) refreshVideoListUi()
+                            }
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                // Non-fatal: some CDNs disallow HEAD; keep the video entry untouched
+            } finally {
+                try { conn?.disconnect() } catch (_: Exception) {}
+            }
+        }
+    }
+
+    private fun formatFileSize(bytes: Long): String {
+        if (bytes <= 0L) return ""
+        val kb = bytes / 1024.0
+        val mb = kb / 1024.0
+        val gb = mb / 1024.0
+        return when {
+            gb >= 1.0 -> String.format(java.util.Locale.US, "%.2f GB", gb)
+            mb >= 1.0 -> String.format(java.util.Locale.US, "%.0f MB", mb)
+            else -> String.format(java.util.Locale.US, "%.0f KB", kb)
         }
     }
 
@@ -1349,10 +1467,10 @@ class VideoSnifferBrowserDialog(
     }
 
     private fun sortedVideos(): List<CapturedVideo> {
-        // Most recently detected first (Web Video Caster style) so switching watch servers
-        // immediately surfaces the newly loaded server's stream at the top of the list.
+        // Full streams first (pushing confirmed tiny <1.5 MB clips below), then most recently detected first
         return capturedVideos.sortedWith(
-            compareByDescending<CapturedVideo> { it.detectedAt }
+            compareBy<CapturedVideo> { it.contentLengthBytes in 1L until SHORT_CLIP_BYTES }
+                .thenByDescending { it.detectedAt }
                 .thenByDescending { it.isMaster }
                 .thenByDescending { it.qualityValue }
         )
@@ -1488,6 +1606,23 @@ class VideoSnifferBrowserDialog(
             })
         }
 
+        if (video.contentLengthBytes > 0L) {
+            val isShort = video.contentLengthBytes < SHORT_CLIP_BYTES
+            val sizeText = formatFileSize(video.contentLengthBytes)
+            badgeRow.addView(TextView(activity).apply {
+                text = if (isShort) "Short ($sizeText)" else sizeText
+                textSize = 10.5f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(if (isShort) Color.parseColor("#FFAB91") else Color.parseColor("#B2DFDB"))
+                background = roundedBg(if (isShort) Color.parseColor("#3B2420") else Color.parseColor("#1D3634"), 6)
+                setPadding(dp(6), dp(2), dp(6), dp(2))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { marginStart = dp(6) }
+            })
+        }
+
         val host = SnifferUrlClassifier.extractHost(video.url).ifBlank { "stream" }
         badgeRow.addView(TextView(activity).apply {
             text = "$host  •  ${video.source}"
@@ -1518,10 +1653,34 @@ class VideoSnifferBrowserDialog(
             }
         })
 
-        // Action buttons row: Play in CloudStream | External Player | Copy
+        // Action buttons row: [Quick Cast if connected] | Copy | External | Play in CloudStream
         val actionsRow = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.END
+        }
+
+        val activeCastSession = CastSessionManager.activeSession.value
+        val activeCastDevice = if (activeCastSession != null &&
+            activeCastSession.state.value != CastSessionState.DISCONNECTED &&
+            activeCastSession.state.value != CastSessionState.ERROR
+        ) activeCastSession.device else null
+
+        if (activeCastDevice != null) {
+            val quickCastBtn = TextView(activity).apply {
+                text = "Cast"
+                textSize = 12f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.WHITE)
+                background = focusableButtonBg(Color.parseColor("#2E7D32"), 8)
+                isFocusable = true
+                setPadding(dp(12), dp(7), dp(12), dp(7))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { marginEnd = dp(8) }
+                setOnClickListener { performCast(activeCastDevice, video) }
+            }
+            actionsRow.addView(quickCastBtn)
         }
 
         val copyBtn = TextView(activity).apply {
@@ -1821,6 +1980,7 @@ class VideoSnifferBrowserDialog(
                 session.loadMedia(payload)
                 withContext(Dispatchers.Main) {
                     Toast.makeText(activity, "Playing on ${device.name}", Toast.LENGTH_SHORT).show()
+                    openCastControllerOverlay()
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "Cast failed to ${device.name}", e)
@@ -1832,6 +1992,45 @@ class VideoSnifferBrowserDialog(
                     ).show()
                 }
             }
+        }
+    }
+
+    /**
+     * Temporarily hides the browser dialog and opens CloudStream's full-screen Cast Controller
+     * (with seekbar, play/pause, stop, volume) — restoring the browser when the user presses Back.
+     */
+    private fun openCastControllerOverlay() {
+        try {
+            webView?.evaluateJavascript(SnifferJsHooks.PAUSE_ALL_MEDIA_JS, null)
+            webView?.onPause()
+            setVideoListExpanded(false)
+
+            val navHostFragment =
+                activity.supportFragmentManager.findFragmentById(R.id.nav_host_fragment) as? NavHostFragment
+            val navController = navHostFragment?.navController
+
+            if (navController != null) {
+                playerReturnListener?.let { navController.removeOnDestinationChangedListener(it) }
+                var enteredCast = false
+                val listener = NavController.OnDestinationChangedListener { _, destination, _ ->
+                    if (destination.id == R.id.navigation_cast_controller) {
+                        enteredCast = true
+                    } else if (enteredCast && !isCleanedUp) {
+                        navController.removeOnDestinationChangedListener(playerReturnListener ?: return@OnDestinationChangedListener)
+                        playerReturnListener = null
+                        dialog?.show()
+                        webView?.onResume()
+                    }
+                }
+                playerReturnListener = listener
+                navController.addOnDestinationChangedListener(listener)
+                dialog?.hide()
+            }
+            activity.navigate(R.id.global_to_navigation_cast_controller)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to open cast controller", e)
+            dialog?.show()
+            webView?.onResume()
         }
     }
 
