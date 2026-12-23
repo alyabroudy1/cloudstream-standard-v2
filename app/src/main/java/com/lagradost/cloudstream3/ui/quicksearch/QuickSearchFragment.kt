@@ -168,7 +168,7 @@ class QuickSearchFragment : Fragment() {
                     ArrayList(),
                     this,
                 ) { callback ->
-                    SearchHelper.handleSearchClickCallback(callback)
+                    SearchHelper.handleSearchClickCallback(callback, searchViewModel)
                 }
             }
 
@@ -206,13 +206,7 @@ class QuickSearchFragment : Fragment() {
                     fragment = this,
                     id = "quickSearchMasterRecycler".hashCode(),
                     { callback ->
-                        SearchHelper.handleSearchClickCallback(callback)
-                        //when (callback.action) {
-                        //SEARCH_ACTION_LOAD -> {
-                        //    clickCallback?.invoke(callback)
-                        //}
-                        //    else -> SearchHelper.handleSearchClickCallback(activity, callback)
-                        //}
+                        SearchHelper.handleSearchClickCallback(callback, searchViewModel)
                     },
                     { item ->
                         bottomSheetDialog = activity?.loadHomepageList(item, dismissCallback = {
@@ -235,27 +229,25 @@ class QuickSearchFragment : Fragment() {
                 // https://stackoverflow.com/questions/6866238/concurrent-modification-exception-adding-to-an-arraylist
                 listLock.lock()
                 (binding?.quickSearchMasterRecycler?.adapter as ParentItemAdapter?)?.apply {
-                    val newItems = list.map { ongoing ->
+                    val newItems = list.mapNotNull { ongoing ->
                         val dataList = ongoing.value.list
                         val dataListFiltered =
                             context?.filterSearchResultByFilmQuality(dataList) ?: dataList
+                        if (dataListFiltered.isEmpty()) return@mapNotNull null
 
                         val homePageList = HomePageList(
                             ongoing.key,
                             dataListFiltered
                         )
 
-                        val expandableList = HomeViewModel.ExpandableHomepageList(
+                        HomeViewModel.ExpandableHomepageList(
                             homePageList,
                             ongoing.value.currentPage,
                             ongoing.value.hasNext
                         )
-
-                        expandableList
                     }
 
                     submitList(newItems)
-                    //notifyDataSetChanged()
                 }
             } catch (e: Exception) {
                 logError(e)

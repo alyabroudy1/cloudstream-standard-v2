@@ -25,7 +25,10 @@ import androidx.lifecycle.ViewModelProvider
 import com.lagradost.cloudstream3.ui.search.LAZY_SEARCH_PREFIX
 
 object SearchHelper {
-    fun handleSearchClickCallback(callback: SearchClickCallback) {
+    fun handleSearchClickCallback(
+        callback: SearchClickCallback,
+        searchViewModelOverride: SearchViewModel? = null
+    ) {
         val card = callback.card
         android.util.Log.d("LazySearch", "SearchHelper.handleSearchClickCallback -> action=${callback.action}, card.url=${card.url}")
         when (callback.action) {
@@ -51,12 +54,14 @@ object SearchHelper {
                         .takeIf { it.isNotBlank() }
                         ?.let { decode(it) }
                     android.util.Log.d("LazySearch", "SearchHelper intercepted lazy URL. providerName='$providerName', query='$query'")
-                    (activity as? FragmentActivity)?.let { act ->
-                        val searchViewModel = ViewModelProvider(act)[SearchViewModel::class.java]
+                    val vm = searchViewModelOverride ?: (activity as? FragmentActivity)?.let { act ->
+                        ViewModelProvider(act)[SearchViewModel::class.java]
+                    }
+                    if (vm != null) {
                         android.util.Log.d("LazySearch", "SearchHelper found ViewModel. Calling resolveLazySearch...")
-                        searchViewModel.resolveLazySearch(providerName, query)
-                    } ?: run {
-                        android.util.Log.e("LazySearch", "SearchHelper Activity is NOT FragmentActivity. Failed to get ViewModel. activity=$activity")
+                        vm.resolveLazySearch(providerName, query)
+                    } else {
+                        android.util.Log.e("LazySearch", "SearchHelper failed to get ViewModel. activity=$activity")
                     }
                     return
                 }

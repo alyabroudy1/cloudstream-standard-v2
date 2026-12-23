@@ -1,5 +1,7 @@
 package com.lagradost.cloudstream3.ui.search
 
+import android.os.SystemClock
+import android.widget.Toast
 import androidx.lifecycle.LiveData
 import androidx.lifecycle.MutableLiveData
 import androidx.lifecycle.ViewModel
@@ -8,6 +10,7 @@ import com.lagradost.cloudstream3.APIHolder.apis
 import com.lagradost.cloudstream3.AcraApplication.Companion.getKey
 import com.lagradost.cloudstream3.AcraApplication.Companion.getKeys
 import com.lagradost.cloudstream3.AcraApplication.Companion.setKey
+import com.lagradost.cloudstream3.CommonActivity.showToast
 import com.lagradost.cloudstream3.HomePageList
 import com.lagradost.cloudstream3.SearchResponse
 import com.lagradost.cloudstream3.amap
@@ -35,6 +38,10 @@ const val SEARCH_HISTORY_KEY = "search_history"
 const val LAZY_SEARCH_PREFIX = "lazy://"
 
 class SearchViewModel : ViewModel() {
+    companion object {
+        private const val EMIT_THROTTLE_MS = 160L
+    }
+
     private val _searchResponse: MutableLiveData<Resource<ExpandableSearchList>> =
         MutableLiveData()
     val searchResponse: LiveData<Resource<ExpandableSearchList>> get() = _searchResponse
@@ -48,25 +55,85 @@ class SearchViewModel : ViewModel() {
 
     private var repos = synchronized(apis) { apis.map { APIRepository(it) } }
 
-    fun clearSearch() {
-        _searchResponse.postValue(Resource.Success(ExpandableSearchList(emptyList(), 0, false)))
-        _currentSearch.postValue(emptyMap())
-        expandableSearches.clear()
-        lazyProviders.clear()
-    }
+    private val searchMapLock = Any()
 
-    var lastQuery: String? = null
-
-    /** Save which providers can searched again and which search result page they are on.
-     * Maps provider name to search list.
-     * @see [HomeViewModel.expandable] */
-    private val expandableSearches: MutableMap<String, ExpandableSearchList> = mutableMapOf()
+    /**
+     * Save which providers can be searched again and which search result page they are on.
+     * Always mutated under [searchMapLock] and posted as an immutable snapshot copy so
+     * parallel IO coroutines never race with RecyclerView DiffUtil on the main thread.
+     */
+    private val expandableSearches: LinkedHashMap<String, ExpandableSearchList> = linkedMapOf()
 
     /** Tracks providers that returned a lazy placeholder during search. Maps provider name → query. */
     private val lazyProviders: MutableMap<String, String> = mutableMapOf()
 
+    /** Active per-provider lazy resolve jobs so duplicate taps are ignored and new searches cancel them. */
+    private val activeLazyJobs: MutableMap<String, Job> = mutableMapOf()
+
+    @Volatile
+    private var lastEmitMs: Long = 0L
+
+    var lastQuery: String? = null
+
+    @Volatile
     private var currentSearchIndex = 0
     private var onGoingSearch: Job? = null
+
+    private fun cancelActiveLazyJobs() {
+        synchronized(searchMapLock) {
+            activeLazyJobs.values.forEach { it.cancel() }
+            activeLazyJobs.clear()
+        }
+    }
+
+    /**
+     * Builds an immutable, DiffUtil-safe snapshot of non-empty provider results.
+     * Real result providers are ordered first (in arrival order), followed by lazy
+     * placeholder providers (in arrival order), preventing row reshuffling while browsing.
+     */
+    private fun snapshotCurrentSearch(): Map<String, ExpandableSearchList> {
+        return synchronized(searchMapLock) {
+            val real = LinkedHashMap<String, ExpandableSearchList>()
+            val lazy = LinkedHashMap<String, ExpandableSearchList>()
+            for ((name, value) in expandableSearches) {
+                if (value.list.isEmpty()) continue
+                val copy = ExpandableSearchList(
+                    list = value.list.toList(),
+                    currentPage = value.currentPage,
+                    hasNext = value.hasNext
+                )
+                val isLazyOnly = copy.list.all { it.url.contains(LAZY_SEARCH_PREFIX) }
+                if (isLazyOnly) {
+                    lazy[name] = copy
+                } else {
+                    real[name] = copy
+                }
+            }
+            LinkedHashMap<String, ExpandableSearchList>(real.size + lazy.size).apply {
+                putAll(real)
+                putAll(lazy)
+            }
+        }
+    }
+
+    private fun postCurrentSearchSnapshot(force: Boolean = false) {
+        val now = SystemClock.elapsedRealtime()
+        if (!force && now - lastEmitMs < EMIT_THROTTLE_MS) return
+        lastEmitMs = now
+        _currentSearch.postValue(snapshotCurrentSearch())
+    }
+
+    fun clearSearch() {
+        currentSearchIndex++
+        onGoingSearch?.cancel()
+        cancelActiveLazyJobs()
+        synchronized(searchMapLock) {
+            expandableSearches.clear()
+            lazyProviders.clear()
+        }
+        _searchResponse.postValue(Resource.Success(ExpandableSearchList(emptyList(), 0, false)))
+        _currentSearch.postValue(emptyMap())
+    }
 
     fun reloadRepos() {
         repos = synchronized(apis) { apis.map { APIRepository(it) } }
@@ -80,6 +147,7 @@ class SearchViewModel : ViewModel() {
     ) {
         currentSearchIndex++
         onGoingSearch?.cancel()
+        cancelActiveLazyJobs()
         onGoingSearch = search(query, providersActive, ignoreSettings, isQuickSearch)
     }
 
@@ -92,67 +160,66 @@ class SearchViewModel : ViewModel() {
         }
     }
 
-    private val lock: MutableSet<String> = mutableSetOf()
+    private val lock: MutableSet<String> = java.util.Collections.synchronizedSet(mutableSetOf())
 
     // ExpandableHomepageList because the home adapter is reused in the search fragment
     suspend fun expandAndReturn(name: String): HomeViewModel.ExpandableHomepageList? {
-        if (lock.contains(name)) return null
-        val query = lastQuery ?: return null
-        val repo = repos.find { it.name == name } ?: return null
+        if (!lock.add(name)) return null
+        try {
+            val query = lastQuery ?: return null
+            val repo = repos.find { it.name == name } ?: return null
 
-        lock += name
-
-        expandableSearches[name]?.let { current ->
-            debugAssert({ !current.hasNext }) {
+            val currentSnapshot = synchronized(searchMapLock) { expandableSearches[name] } ?: return null
+            debugAssert({ !currentSnapshot.hasNext }) {
                 "Expand called when not needed"
             }
 
-            val nextPage = current.currentPage + 1
+            val nextPage = currentSnapshot.currentPage + 1
             val next = repo.search(query, nextPage)
-            if (next is Resource.Success) {
-                val nextValue = next.value
-                expandableSearches[name]?.apply {
-                    this.hasNext = nextValue.hasNext
-                    this.currentPage = nextPage
+            val updated = synchronized(searchMapLock) {
+                val entry = expandableSearches[name] ?: return@synchronized null
+                if (next is Resource.Success) {
+                    val nextValue = next.value
+                    entry.hasNext = nextValue.hasNext
+                    entry.currentPage = nextPage
 
-                    debugWarning({ nextValue.items.any { outer -> this.list.any { it.url == outer.url } } }) {
-                        "Expanded search contained an item that was previously already in the list.\nQuery = $query, ${nextValue.items} = ${this.list}"
+                    debugWarning({ nextValue.items.any { outer -> entry.list.any { it.url == outer.url } } }) {
+                        "Expanded search contained an item that was previously already in the list.\nQuery = $query"
                     }
 
-                    // just to be sure we are not adding the same shit for some reason
-                    // Avoids weird behavior in the recyclerview by recreating the list
-                    this.list = (this.list + nextValue.items).distinctBy { it.url }
-                } ?: debugWarning {
-                    "Expanded an item not in search load named $name, current list is ${expandableSearches.keys}"
+                    entry.list = (entry.list + nextValue.items).distinctBy { it.url }
+                } else {
+                    entry.hasNext = false
                 }
-            } else {
-                current.hasNext = false
-            }
+                ExpandableSearchList(entry.list.toList(), entry.currentPage, entry.hasNext)
+            } ?: return null
 
-            _searchResponse.postValue(Resource.Success(bundleSearch(expandableSearches)))
-            _currentSearch.postValue(expandableSearches)
+            val snapshot = snapshotCurrentSearch()
+            _searchResponse.postValue(Resource.Success(bundleSearch(snapshot)))
+            _currentSearch.postValue(snapshot)
+
+            return HomeViewModel.ExpandableHomepageList(
+                HomePageList(name, updated.list),
+                updated.currentPage,
+                updated.hasNext
+            )
+        } finally {
+            lock.remove(name)
         }
-
-        lock -= name
-
-        val item = expandableSearches[name] ?: return null
-        return HomeViewModel.ExpandableHomepageList(
-            HomePageList(name, item.list),
-            item.currentPage,
-            item.hasNext
-        )
     }
 
-    private fun bundleSearch(lists: MutableMap<String, ExpandableSearchList>): ExpandableSearchList {
+    private fun bundleSearch(lists: Map<String, ExpandableSearchList>): ExpandableSearchList {
+        if (lists.isEmpty()) {
+            return ExpandableSearchList(emptyList(), 0, false)
+        }
         if (lists.size == 1) {
             return lists.values.first()
         }
 
         val list = ArrayList<SearchResponse>()
-        val nestedList =
-            lists.map { it.value.list }
+        val nestedList = lists.map { it.value.list }
 
-        // I do it this way to move the relevant search results to the top
+        // Interleave top results from each provider so relevant matches surface near the top
         var index = 0
         while (true) {
             var added = 0
@@ -190,7 +257,7 @@ class SearchViewModel : ViewModel() {
                     SearchHistoryItem(
                         searchedAt = System.currentTimeMillis(),
                         searchText = query,
-                        type = emptyList(), // TODO implement tv type
+                        type = emptyList(),
                         key = key,
                     )
                 )
@@ -198,93 +265,134 @@ class SearchViewModel : ViewModel() {
 
             _searchResponse.postValue(Resource.Loading())
             _currentSearch.postValue(emptyMap())
-            expandableSearches.clear()
-
+            synchronized(searchMapLock) {
+                expandableSearches.clear()
+                lazyProviders.clear()
+            }
+            lastEmitMs = 0L
             lastQuery = query
 
-            withContext(Dispatchers.IO) { // This interrupts UI otherwise
+            withContext(Dispatchers.IO) {
                 repos.filter { a ->
-                    (ignoreSettings || (providersActive.isEmpty() || providersActive.contains(a.name))) && (!isQuickSearch || a.hasQuickSearch)
+                    (ignoreSettings || (providersActive.isEmpty() || providersActive.contains(a.name))) &&
+                        (!isQuickSearch || a.hasQuickSearch)
                 }.amap { a -> // Parallel
                     val search = if (isQuickSearch) a.quickSearch(query) else a.search(query, 1)
                     if (currentSearchIndex != currentIndex) return@amap
                     if (search is Resource.Success) {
                         val searchValue = search.value
-                        expandableSearches[a.name] =
-                            ExpandableSearchList(searchValue.items, 1, searchValue.hasNext)
-
-                    // Track lazy placeholders so resolveLazySearch() knows the query
-                    if (searchValue.items.any { it.url.contains(LAZY_SEARCH_PREFIX) }) {
-                        lazyProviders[a.name] = query
-                        android.util.Log.d("LazySearch", "SearchViewModel -> saved lazy provider: ${a.name} for query: $query")
+                        if (searchValue.items.isNotEmpty()) {
+                            synchronized(searchMapLock) {
+                                if (currentSearchIndex != currentIndex) return@amap
+                                expandableSearches[a.name] =
+                                    ExpandableSearchList(searchValue.items, 1, searchValue.hasNext)
+                                if (searchValue.items.any { it.url.contains(LAZY_SEARCH_PREFIX) }) {
+                                    lazyProviders[a.name] = query
+                                    android.util.Log.d(
+                                        "LazySearch",
+                                        "SearchViewModel -> saved lazy provider: ${a.name} for query: $query"
+                                    )
+                                }
+                            }
+                            postCurrentSearchSnapshot(force = false)
+                        }
                     }
-                    }
-
-                    _currentSearch.postValue(expandableSearches)
                 }
 
-                if (currentSearchIndex != currentIndex) return@withContext // this should prevent rewrite of existing data bug
+                if (currentSearchIndex != currentIndex) return@withContext
 
-                _currentSearch.postValue(expandableSearches)
-                val list = bundleSearch(expandableSearches)
-
-                _searchResponse.postValue(Resource.Success(list))
+                val finalSnapshot = snapshotCurrentSearch()
+                _currentSearch.postValue(finalSnapshot)
+                _searchResponse.postValue(Resource.Success(bundleSearch(finalSnapshot)))
             }
         }
 
     /**
      * Resolves a lazy search placeholder: runs the FULL search (with CF WebView fallback)
      * for a single provider that was previously blocked by Cloudflare.
-     * Called when the user taps a "Tap to search" placeholder card.
+     *
+     * Guarded by [currentSearchIndex] and deduplicated per provider so double-taps or stale
+     * resolutions after starting a new search never corrupt current results.
      */
-    /**
-     * @param requestedQuery the query carried in the placeholder's own URL. Prefer it over
-     * [lazyProviders]: the ViewModel that ran the search is not necessarily this one — quick search
-     * scopes its ViewModel to the fragment while the tap handler resolves the activity-scoped
-     * instance — and neither survives the activity being recreated. The map is kept only as a
-     * fallback for placeholders minted before the query was embedded in the URL.
-     */
-    fun resolveLazySearch(providerName: String, requestedQuery: String? = null) = viewModelScope.launchSafe {
-        android.util.Log.d("LazySearch", "SearchViewModel.resolveLazySearch called for provider='$providerName', requestedQuery='$requestedQuery'")
-        val query = requestedQuery?.takeIf { it.isNotBlank() }
-            ?: lazyProviders.remove(providerName)
-            ?: lastQuery
-        if (query == null) {
-            android.util.Log.e("LazySearch", "SearchViewModel -> No query for '$providerName': none in the placeholder URL, none in lazyProviders (contents: ${lazyProviders.keys}), no lastQuery")
-            return@launchSafe
-        }
-        lazyProviders.remove(providerName)
-        val repo = repos.find { it.name == providerName }
-        if (repo == null) {
-            android.util.Log.e("LazySearch", "SearchViewModel -> No repo found for providerName '$providerName'")
-            return@launchSafe
+    fun resolveLazySearch(providerName: String, requestedQuery: String? = null) {
+        val targetIndex = currentSearchIndex
+        val existingJob = synchronized(searchMapLock) { activeLazyJobs[providerName] }
+        if (existingJob?.isActive == true) {
+            android.util.Log.d("LazySearch", "Already resolving '$providerName', ignoring duplicate tap")
+            return
         }
 
-        android.util.Log.d("LazySearch", "SearchViewModel -> Commencing full search for '$providerName' with query='$query'")
-        // Show loading (the existing row stays visible)
-        _searchResponse.postValue(Resource.Loading())
+        val job = viewModelScope.launchSafe {
+            try {
+                android.util.Log.d(
+                    "LazySearch",
+                    "SearchViewModel.resolveLazySearch called for provider='$providerName', requestedQuery='$requestedQuery'"
+                )
+                val query = requestedQuery?.takeIf { it.isNotBlank() }
+                    ?: synchronized(searchMapLock) { lazyProviders.remove(providerName) }
+                    ?: lastQuery
+                if (query == null) {
+                    android.util.Log.e("LazySearch", "SearchViewModel -> No query for '$providerName'")
+                    return@launchSafe
+                }
+                synchronized(searchMapLock) { lazyProviders.remove(providerName) }
 
-        withContext(Dispatchers.IO) {
-            // Full search — this WILL trigger CF bypass WebView if needed
-            val search = try {
-                repo.search("LAZY_BYPASS:$query", 1)
-            } catch (e: Exception) {
-                Resource.Failure(false, e.message ?: "Failed lazy resolve")
-            }
-            android.util.Log.d("LazySearch", "SearchViewModel -> Search result for '$providerName' is $search")
-            if (search is Resource.Success) {
-                val searchValue = search.value
-                expandableSearches[providerName] =
-                    ExpandableSearchList(searchValue.items, 1, searchValue.hasNext)
-                android.util.Log.d("LazySearch", "SearchViewModel -> Updated expandableSearches with ${searchValue.items.size} items for '$providerName'")
-            } else {
-                android.util.Log.e("LazySearch", "SearchViewModel -> Full search failed. Removing '$providerName' from results.")
-                // CF solve failed entirely — remove the placeholder row
-                expandableSearches.remove(providerName)
-            }
+                val repo = repos.find { it.name == providerName }
+                if (repo == null) {
+                    android.util.Log.e("LazySearch", "SearchViewModel -> No repo found for '$providerName'")
+                    return@launchSafe
+                }
 
-            _currentSearch.postValue(expandableSearches)
-            _searchResponse.postValue(Resource.Success(bundleSearch(expandableSearches)))
+                _searchResponse.postValue(Resource.Loading())
+                showToast("Searching $providerName...", Toast.LENGTH_SHORT)
+
+                withContext(Dispatchers.IO) {
+                    val search = try {
+                        repo.search("LAZY_BYPASS:$query", 1)
+                    } catch (e: Exception) {
+                        Resource.Failure(false, e.message ?: "Failed lazy resolve")
+                    }
+
+                    // Discard if the user started a new search or cleared search while CF was running
+                    if (currentSearchIndex != targetIndex) return@withContext
+
+                    val resolvedItems = (search as? Resource.Success)?.value?.items.orEmpty()
+                    synchronized(searchMapLock) {
+                        if (currentSearchIndex != targetIndex) return@withContext
+                        if (search is Resource.Success && resolvedItems.isNotEmpty()) {
+                            expandableSearches[providerName] =
+                                ExpandableSearchList(resolvedItems, 1, search.value.hasNext)
+                            android.util.Log.d(
+                                "LazySearch",
+                                "SearchViewModel -> Resolved ${resolvedItems.size} items for '$providerName'"
+                            )
+                        } else {
+                            // Remove placeholder cleanly instead of leaving an empty provider row
+                            expandableSearches.remove(providerName)
+                            android.util.Log.d(
+                                "LazySearch",
+                                "SearchViewModel -> No items for '$providerName' ($search), removing placeholder"
+                            )
+                        }
+                    }
+
+                    if (resolvedItems.isEmpty()) {
+                        showToast("No results from $providerName", Toast.LENGTH_SHORT)
+                    }
+
+                    val snapshot = snapshotCurrentSearch()
+                    _currentSearch.postValue(snapshot)
+                    _searchResponse.postValue(Resource.Success(bundleSearch(snapshot)))
+                }
+            } finally {
+                synchronized(searchMapLock) {
+                    activeLazyJobs.remove(providerName)
+                }
+            }
+        }
+
+        synchronized(searchMapLock) {
+            activeLazyJobs[providerName] = job
         }
     }
 }
