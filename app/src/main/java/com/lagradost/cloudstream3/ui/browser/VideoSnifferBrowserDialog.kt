@@ -1866,10 +1866,12 @@ class VideoSnifferBrowserDialog(
      */
     private fun showExternalPlayerPicker(video: CapturedVideo) {
         webView?.evaluateJavascript(SnifferJsHooks.PAUSE_ALL_MEDIA_JS, null)
-        // Start network cast discovery in the background so devices are ready
-        try {
-            CastSessionManager.startAllDiscovery(activity)
-        } catch (_: Exception) {
+        // Start network cast discovery on phones so devices are ready; keep paused on TV
+        if (!isLayout(TV)) {
+            try {
+                CastSessionManager.startAllDiscovery(activity)
+            } catch (_: Exception) {
+            }
         }
 
         val installedActions = VideoClickActionHolder.getPlayers(activity)
@@ -1953,12 +1955,18 @@ class VideoSnifferBrowserDialog(
             val suffix = if (activeSession?.device?.id == d.id) " ✓" else ""
             options.add("${d.name} (${d.type})$suffix")
         }
+        options.add("Smart TV Web App (Samsung / Browser)")
         options.add(activity.getString(R.string.scan_for_devices))
 
         AlertDialog.Builder(activity)
             .setTitle(R.string.cast_to_device)
             .setItems(options.toTypedArray()) { _, index ->
                 val scanIndex = options.lastIndex
+                val tvWebIndex = options.lastIndex - 1
+                if (index == tvWebIndex) {
+                    com.lagradost.cloudstream3.cast.tvweb.TvWebServerDialog.show(activity)
+                    return@setItems
+                }
                 if (index == scanIndex) {
                     CastSessionManager.startAllDiscovery(activity)
                     Toast.makeText(activity, R.string.scanning_for_devices, Toast.LENGTH_SHORT).show()

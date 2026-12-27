@@ -100,9 +100,12 @@ class RepoLinkGenerator(
             }
         }
 
-        val result = APIRepository(
+        val api = if (current.apiName == com.lagradost.cloudstream3.ui.discover.DiscoverProvider.NAME) {
+            com.lagradost.cloudstream3.ui.discover.DiscoverProvider.instance
+        } else {
             getApiFromNameNull(current.apiName) ?: throw Exception("This provider does not exist")
-        ).loadLinks(
+        }
+        val result = APIRepository(api).loadLinks(
             current.data,
             isCasting = isCasting,
             fallbackPageUrl = if (getAll()?.size == 1) page?.url else null,

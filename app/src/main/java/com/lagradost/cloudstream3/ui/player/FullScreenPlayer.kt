@@ -1107,6 +1107,7 @@ open class FullScreenPlayer : AbstractPlayerFragment() {
 
                 loudnessEnhancer?.release()
                 loudnessEnhancer = null
+                audioEnhancer.release()
             }
         }
     }
@@ -1522,6 +1523,14 @@ open class FullScreenPlayer : AbstractPlayerFragment() {
     }
 
     private var loudnessEnhancer: LoudnessEnhancer? = null
+    protected val audioEnhancer = com.lagradost.cloudstream3.ui.player.audio.PlayerAudioEnhancer()
+
+    protected fun attachAudioEnhancer() {
+        val audioSessionId = (playerView?.player as? ExoPlayer)?.audioSessionId
+        if (audioSessionId != null && audioSessionId > 0 && audioSessionId != AudioManager.ERROR) {
+            audioEnhancer.attach(audioSessionId)
+        }
+    }
 
     @OptIn(UnstableApi::class)
     private fun handleVolumeAdjustment(

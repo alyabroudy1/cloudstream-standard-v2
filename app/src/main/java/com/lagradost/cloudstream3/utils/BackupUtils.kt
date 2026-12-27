@@ -38,10 +38,16 @@ import java.io.IOException
 import java.io.OutputStream
 import java.io.PrintWriter
 import java.lang.System.currentTimeMillis
+import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Date
 
 object BackupUtils {
+    private const val AUTO_BACKUP_PREFIX = "CS3_AutoBackup_"
+    private const val MANUAL_BACKUP_PREFIX = "CS3_Backup_"
+    private const val DEFAULT_BACKUP_SUBFOLDER = "CloudStream/Backups"
+    private const val MAX_AUTO_BACKUPS = 3
+    private const val LAST_AUTO_BACKUP_HASH_KEY = "last_auto_backup_sha256"
 
     /**
      * No sensitive or breaking data in the backup
@@ -160,40 +166,62 @@ object BackupUtils {
     }
 
     @SuppressLint("SimpleDateFormat")
-    fun backup(context: Context?) = ioSafe {
+    fun backup(context: Context?, isAutomatic: Boolean = false) = ioSafe {
         if (context == null) return@ioSafe
 
         var fileStream: OutputStream? = null
         var printStream: PrintWriter? = null
         try {
             if (!context.checkWrite()) {
-                showToast(R.string.backup_failed, Toast.LENGTH_LONG)
-                context.getActivity()?.requestRW()
+                if (!isAutomatic) {
+                    showToast(R.string.backup_failed, Toast.LENGTH_LONG)
+                    context.getActivity()?.requestRW()
+                }
                 return@ioSafe
             }
 
-            val date = SimpleDateFormat("yyyy_MM_dd_HH_mm").format(Date(currentTimeMillis()))
-            val displayName = "CS3_Backup_${date}"
             val backupFile = getBackup(context)
+            val serialized = mapper.writeValueAsString(backupFile)
+            val contentHash = sha256Hex(serialized)
+            val prefs = context.getDefaultSharedPrefs()
+
+            if (isAutomatic) {
+                val lastHash = prefs.getString(LAST_AUTO_BACKUP_HASH_KEY, null)
+                if (lastHash == contentHash && hasExistingAutoBackup(context)) {
+                    return@ioSafe
+                }
+            }
+
+            val date = SimpleDateFormat("yyyy_MM_dd_HH_mm").format(Date(currentTimeMillis()))
+            val prefix = if (isAutomatic) AUTO_BACKUP_PREFIX else MANUAL_BACKUP_PREFIX
+            val displayName = "${prefix}${date}"
             val stream = setupBackupStream(context, displayName)
 
             fileStream = stream.openNew()
             printStream = PrintWriter(fileStream)
-            printStream.print(mapper.writeValueAsString(backupFile))
+            printStream.print(serialized)
+            printStream.flush()
 
-            showToast(
-                R.string.backup_success,
-                Toast.LENGTH_LONG
-            )
-        } catch (e: Exception) {
-            logError(e)
-            try {
+            if (isAutomatic) {
+                prefs.edit().putString(LAST_AUTO_BACKUP_HASH_KEY, contentHash).apply()
+                pruneOldAutoBackups(context, MAX_AUTO_BACKUPS)
+            } else {
                 showToast(
-                    txt(R.string.backup_failed_error_format, e.toString()),
+                    R.string.backup_success,
                     Toast.LENGTH_LONG
                 )
-            } catch (e: Exception) {
-                logError(e)
+            }
+        } catch (e: Exception) {
+            logError(e)
+            if (!isAutomatic) {
+                try {
+                    showToast(
+                        txt(R.string.backup_failed_error_format, e.toString()),
+                        Toast.LENGTH_LONG
+                    )
+                } catch (e: Exception) {
+                    logError(e)
+                }
             }
         } finally {
             printStream?.closeQuietly()
@@ -201,13 +229,56 @@ object BackupUtils {
         }
     }
 
+    private fun sha256Hex(input: String): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }
+    }
+
+    private fun resolveBackupDirectory(context: Context): SafeFile? {
+        val (currentDir, customPath) = getCurrentBackupDir(context)
+        val base = currentDir ?: getDefaultBackupDir(context) ?: return null
+        return if (customPath.isNullOrBlank()) {
+            base.gotoDirectory(DEFAULT_BACKUP_SUBFOLDER, createMissingDirectories = false) ?: base
+        } else {
+            base
+        }
+    }
+
+    private fun hasExistingAutoBackup(context: Context): Boolean {
+        return try {
+            val dir = resolveBackupDirectory(context) ?: return false
+            dir.listFiles()?.any { f ->
+                f.name()?.startsWith(AUTO_BACKUP_PREFIX) == true
+            } == true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun pruneOldAutoBackups(context: Context, maxKeep: Int) {
+        try {
+            val dir = resolveBackupDirectory(context) ?: return
+            val autoFiles = dir.listFiles()
+                ?.filter { it.name()?.startsWith(AUTO_BACKUP_PREFIX) == true }
+                ?.sortedByDescending { it.lastModified() ?: 0L }
+                ?: return
+            autoFiles.drop(maxKeep).forEach { old ->
+                try { old.delete() } catch (_: Exception) {}
+            }
+        } catch (e: Exception) {
+            logError(e)
+        }
+    }
+
     @Throws(IOException::class)
     private fun setupBackupStream(context: Context, name: String, ext: String = "txt"): StreamData {
+        val (currentDir, customPath) = getCurrentBackupDir(context)
+        val base = currentDir ?: getDefaultBackupDir(context) ?: throw IOException("Bad config")
+        val subfolder = if (customPath.isNullOrBlank()) DEFAULT_BACKUP_SUBFOLDER else null
         return setupStream(
-            baseFile = getCurrentBackupDir(context).first ?: getDefaultBackupDir(context)
-            ?: throw IOException("Bad config"),
+            baseFile = base,
             name,
-            folder = null,
+            folder = subfolder,
             extension = ext,
             tryResume = false
         )

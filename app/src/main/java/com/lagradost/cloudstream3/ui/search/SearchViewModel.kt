@@ -112,31 +112,69 @@ class SearchViewModel : ViewModel() {
         }
     }
 
+    private fun relevanceScore(title: String, queryLower: String, queryTokens: List<String>): Int {
+        if (queryLower.isBlank()) return 0
+        val t = title.trim().lowercase()
+        if (t == queryLower) return 100
+        if (t.startsWith(queryLower)) return 80
+        if (t.contains(queryLower)) return 60
+        if (queryTokens.isNotEmpty() && queryTokens.all { t.contains(it) }) return 40
+        return 0
+    }
+
     /**
      * Builds an immutable, DiffUtil-safe snapshot of non-empty provider results.
-     * Real result providers are ordered first (in arrival order), followed by lazy
-     * placeholder providers (in arrival order), preventing row reshuffling while browsing.
+     * Ranks real result items and provider rows by relevance to [lastQuery] (exact/strong
+     * matches first, preserving arrival order within each tier), followed by lazy placeholder
+     * providers at the bottom.
      */
     private fun snapshotCurrentSearch(): Map<String, ExpandableSearchList> {
+        val qLower = lastQuery?.trim()?.lowercase().orEmpty()
+        val qTokens = qLower.split(Regex("""\s+""")).filter { it.length >= 2 }
         return synchronized(searchMapLock) {
-            val real = LinkedHashMap<String, ExpandableSearchList>()
+            val realScored = mutableListOf<Triple<String, ExpandableSearchList, Int>>()
             val lazy = LinkedHashMap<String, ExpandableSearchList>()
             for ((name, value) in expandableSearches) {
                 if (value.list.isEmpty()) continue
-                val copy = ExpandableSearchList(
-                    list = value.list.toList(),
-                    currentPage = value.currentPage,
-                    hasNext = value.hasNext
-                )
-                val isLazyOnly = copy.list.all { it.url.contains(LAZY_SEARCH_PREFIX) }
+                val itemsCopy = value.list.toList()
+                val isLazyOnly = itemsCopy.all { it.url.contains(LAZY_SEARCH_PREFIX) }
                 if (isLazyOnly) {
-                    lazy[name] = copy
+                    lazy[name] = ExpandableSearchList(
+                        list = itemsCopy,
+                        currentPage = value.currentPage,
+                        hasNext = value.hasNext
+                    )
                 } else {
-                    real[name] = copy
+                    val sortedItems = if (qLower.isNotBlank()) {
+                        itemsCopy.sortedByDescending { relevanceScore(it.name, qLower, qTokens) }
+                    } else itemsCopy
+                    val bestScore = if (qLower.isNotBlank()) {
+                        sortedItems.firstOrNull()?.let { relevanceScore(it.name, qLower, qTokens) } ?: 0
+                    } else 0
+                    val tier = when {
+                        bestScore >= 80 -> 2
+                        bestScore >= 40 -> 1
+                        else -> 0
+                    }
+                    realScored.add(
+                        Triple(
+                            name,
+                            ExpandableSearchList(
+                                list = sortedItems,
+                                currentPage = value.currentPage,
+                                hasNext = value.hasNext
+                            ),
+                            tier
+                        )
+                    )
                 }
             }
-            LinkedHashMap<String, ExpandableSearchList>(real.size + lazy.size).apply {
-                putAll(real)
+            // Stable sort by relevance tier so arrival order is preserved within each tier
+            val orderedReal = realScored.sortedByDescending { it.third }
+            LinkedHashMap<String, ExpandableSearchList>(orderedReal.size + lazy.size).apply {
+                for ((name, list, _) in orderedReal) {
+                    put(name, list)
+                }
                 putAll(lazy)
             }
         }
@@ -209,14 +247,16 @@ class SearchViewModel : ViewModel() {
                 val entry = expandableSearches[name] ?: return@synchronized null
                 if (next is Resource.Success) {
                     val nextValue = next.value
-                    entry.hasNext = nextValue.hasNext
-                    entry.currentPage = nextPage
-
-                    debugWarning({ nextValue.items.any { outer -> entry.list.any { it.url == outer.url } } }) {
-                        "Expanded search contained an item that was previously already in the list.\nQuery = $query"
+                    val existingUrls = entry.list.mapTo(HashSet()) { it.url }
+                    val uniqueNew = nextValue.items.filter { existingUrls.add(it.url) }
+                    if (uniqueNew.isNotEmpty()) {
+                        entry.list = entry.list + uniqueNew
+                        entry.currentPage = nextPage
+                        entry.hasNext = nextValue.hasNext
+                    } else {
+                        // Provider returned no new unique items — stop paginating
+                        entry.hasNext = false
                     }
-
-                    entry.list = (entry.list + nextValue.items).distinctBy { it.url }
                 } else {
                     entry.hasNext = false
                 }

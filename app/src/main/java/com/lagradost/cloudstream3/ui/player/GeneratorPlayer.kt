@@ -208,8 +208,9 @@ class GeneratorPlayer : FullScreenPlayer() {
 
     override fun onTracksInfoChanged() {
         val tracks = player.getVideoTracks()
-        playerBinding?.playerTracksBtt?.isVisible =
-            tracks.allVideoTracks.size > 1 || tracks.allAudioTracks.size > 1
+        // Always show Tracks button so Audio Mode (Voice Boost / Night Mode) is always accessible
+        playerBinding?.playerTracksBtt?.isVisible = true
+        attachAudioEnhancer()
         // Only set the preferred language if it is available.
         // Otherwise it may give some users audio track init failed!
         if (tracks.allAudioTracks.any { it.language == preferredAudioTrackLanguage }) {
@@ -221,6 +222,7 @@ class GeneratorPlayer : FullScreenPlayer() {
         super.playerStatusChanged()
         if (player.getIsPlaying()) {
             viewModel.forceClearCache = false
+            attachAudioEnhancer()
         }
     }
 
@@ -1409,6 +1411,29 @@ class GeneratorPlayer : FullScreenPlayer() {
 
                 binding.videoTracksHolder.isVisible = currentVideoTracks.size > 1
                 binding.audioTracksHolder.isVisible = currentAudioTracks.size > 1
+
+                // Wire Audio Mode (Normal / Voice Boost / Night Mode)
+                var selectedAudioPreset = audioEnhancer.getCurrentPreset()
+                when (selectedAudioPreset) {
+                    com.lagradost.cloudstream3.ui.player.audio.PlayerAudioEnhancer.AudioPreset.OFF ->
+                        binding.audioModeOff.isChecked = true
+                    com.lagradost.cloudstream3.ui.player.audio.PlayerAudioEnhancer.AudioPreset.VOICE_BOOST ->
+                        binding.audioModeVoice.isChecked = true
+                    com.lagradost.cloudstream3.ui.player.audio.PlayerAudioEnhancer.AudioPreset.NIGHT_MODE ->
+                        binding.audioModeNight.isChecked = true
+                }
+                binding.audioEnhancerGroup.setOnCheckedChangeListener { _, checkedId ->
+                    selectedAudioPreset = when (checkedId) {
+                        R.id.audio_mode_voice ->
+                            com.lagradost.cloudstream3.ui.player.audio.PlayerAudioEnhancer.AudioPreset.VOICE_BOOST
+                        R.id.audio_mode_night ->
+                            com.lagradost.cloudstream3.ui.player.audio.PlayerAudioEnhancer.AudioPreset.NIGHT_MODE
+                        else ->
+                            com.lagradost.cloudstream3.ui.player.audio.PlayerAudioEnhancer.AudioPreset.OFF
+                    }
+                    val sid = (playerView?.player as? androidx.media3.exoplayer.ExoPlayer)?.audioSessionId
+                    audioEnhancer.setPreset(selectedAudioPreset, sid)
+                }
 
                 fun dismiss() {
                     if (isPlaying) {

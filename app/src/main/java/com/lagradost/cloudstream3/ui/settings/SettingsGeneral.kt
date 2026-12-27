@@ -381,6 +381,15 @@ class SettingsGeneral : PreferenceFragmentCompat() {
             return@setOnPreferenceClickListener true
         }
 
+        findPreference<androidx.preference.Preference>("tv_web_server_key")
+            ?.hideOn(TV or EMULATOR)
+            ?.setOnPreferenceClickListener {
+                activity?.let { act ->
+                    com.lagradost.cloudstream3.cast.tvweb.TvWebServerDialog.show(act)
+                }
+                true
+            }
+
         try {
             beneneCount =
                 settingsManager.getInt(getString(R.string.benene_count), 0)

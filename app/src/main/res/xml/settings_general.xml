@@ -7,6 +7,12 @@
         android:title="@string/app_language" />
 
     <Preference
+        android:icon="@drawable/ic_baseline_tv_24"
+        android:key="tv_web_server_key"
+        android:title="Smart TV Web App (Samsung / Browser)"
+        app:summary="Host CloudStream on Wi-Fi for Samsung Tizen &amp; Smart TV browsers" />
+
+    <Preference
         android:icon="@drawable/ic_baseline_warning_24"
         android:key="@string/legal_notice_key"
         android:title="@string/legal_notice" />

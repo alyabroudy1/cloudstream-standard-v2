@@ -2898,9 +2898,15 @@ class ResultViewModel2 : ViewModel() {
         _page.postValue(Resource.Loading(url))
         _episodes.postValue(Resource.Loading())
         val api =
-            APIHolder.getApiFromNameNull(searchResponse.apiName) ?: APIHolder.getApiFromUrlNull(
-                searchResponse.url
-            ) ?: APIRepository.noneApi
+            if (searchResponse.apiName == com.lagradost.cloudstream3.ui.discover.DiscoverProvider.NAME ||
+                com.lagradost.cloudstream3.ui.discover.DiscoverProvider.isDiscoverUrl(searchResponse.url)
+            ) {
+                com.lagradost.cloudstream3.ui.discover.DiscoverProvider.instance
+            } else {
+                APIHolder.getApiFromNameNull(searchResponse.apiName) ?: APIHolder.getApiFromUrlNull(
+                    searchResponse.url
+                ) ?: APIRepository.noneApi
+            }
         val repo = APIRepository(api)
         val response = LoadResponseFromSearch(
             name = searchResponse.name,
@@ -2949,7 +2955,13 @@ class ResultViewModel2 : ViewModel() {
             currentShowFillers = showFillers
 
             // set api
-            val api = APIHolder.getApiFromNameNull(apiName) ?: APIHolder.getApiFromUrlNull(url)
+            val api = if (apiName == com.lagradost.cloudstream3.ui.discover.DiscoverProvider.NAME ||
+                com.lagradost.cloudstream3.ui.discover.DiscoverProvider.isDiscoverUrl(url)
+            ) {
+                com.lagradost.cloudstream3.ui.discover.DiscoverProvider.instance
+            } else {
+                APIHolder.getApiFromNameNull(apiName) ?: APIHolder.getApiFromUrlNull(url)
+            }
             if (api == null) {
                 _page.postValue(
                     Resource.Failure(

@@ -172,9 +172,17 @@ class PackedJsEmbedResolver(
                     val subUrl = match.value.replace("\\/", "/")
                     if (!SnifferAdBlocker.shouldBlockRequest(subUrl) &&
                         !subUrl.contains("thumb", ignoreCase = true) &&
-                        !subUrl.contains("sprite", ignoreCase = true)
+                        !subUrl.contains("sprite", ignoreCase = true) &&
+                        !subUrl.contains("_sli.", ignoreCase = true)
                     ) {
-                        subtitleCallback(newSubtitleFile("Auto", subUrl))
+                        val lowerSub = subUrl.lowercase()
+                        val subLang = when {
+                            lowerSub.contains("arab") || Regex("""[/_.\-]ar[/_.\-]""").containsMatchIn(lowerSub) -> "Arabic"
+                            lowerSub.contains("engl") || Regex("""[/_.\-]en[/_.\-]""").containsMatchIn(lowerSub) -> "English"
+                            lowerSub.contains("fren") || Regex("""[/_.\-]fr[/_.\-]""").containsMatchIn(lowerSub) -> "French"
+                            else -> "Auto"
+                        }
+                        subtitleCallback(newSubtitleFile(subLang, subUrl))
                     }
                 }
             }

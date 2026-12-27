@@ -283,7 +283,9 @@ class SubtitlesFragment : DialogFragment() {
         }
 
         fun getAutoSelectLanguageTagIETF(): String {
-            return getKey(SUBTITLE_AUTO_SELECT_KEY) ?: "en"
+            return getKey(SUBTITLE_AUTO_SELECT_KEY)
+                ?: java.util.Locale.getDefault().language.takeIf { it.isNotBlank() }
+                ?: "en"
         }
     }
 

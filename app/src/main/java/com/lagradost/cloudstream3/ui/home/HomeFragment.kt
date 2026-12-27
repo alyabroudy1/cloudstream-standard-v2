@@ -358,6 +358,7 @@ class HomeFragment : Fragment() {
         fun Context.selectHomepage(selectedApiName: String?, callback: (String) -> Unit) {
             val validAPIs = filterProviderByPreferredMedia().toMutableList()
 
+            validAPIs.add(0, com.lagradost.cloudstream3.ui.discover.DiscoverProvider.instance)
             validAPIs.add(0, randomApi)
             validAPIs.add(0, noneApi)
             //val builder: AlertDialog.Builder = AlertDialog.Builder(this)

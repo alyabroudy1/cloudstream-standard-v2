@@ -200,6 +200,10 @@ class MainActivity : AppCompatActivity(), ColorPickerDialogListener, BiometricCa
     companion object {
         var activityResultLauncher: ActivityResultLauncher<Intent>? = null
 
+        @Volatile
+        var isActivityResumed: Boolean = false
+            private set
+
         const val TAG = "MAINACT"
         const val ANIMATED_OUTLINE: Boolean = false
         var lastError: String? = null
@@ -634,6 +638,7 @@ class MainActivity : AppCompatActivity(), ColorPickerDialogListener, BiometricCa
 
     override fun onResume() {
         super.onResume()
+        isActivityResumed = true
         afterPluginsLoadedEvent += ::onAllPluginsLoaded
         setActivityInstance(this)
         try {
@@ -646,6 +651,7 @@ class MainActivity : AppCompatActivity(), ColorPickerDialogListener, BiometricCa
     }
 
     override fun onPause() {
+        isActivityResumed = false
         super.onPause()
 
         // Start any delayed updates
@@ -703,6 +709,31 @@ class MainActivity : AppCompatActivity(), ColorPickerDialogListener, BiometricCa
         builder.show().setDefaultFocus()
     }
 
+    override fun onStart() {
+        super.onStart()
+        // Resume cast discovery on phones only; Smart TVs act as receivers and keep discovery paused
+        // to save RAM and Wi-Fi multicast overhead.
+        if (!isLayout(TV)) {
+            ioSafe {
+                try {
+                    com.lagradost.cloudstream3.cast.CastSessionManager.startAllDiscovery(this@MainActivity)
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        // Pause background cast discovery when app is not visible and no cast session is active
+        if (!com.lagradost.cloudstream3.cast.CastSessionManager.isConnected()) {
+            try {
+                com.lagradost.cloudstream3.cast.CastSessionManager.stopAllDiscovery()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
     override fun onDestroy() {
         filesToDelete.forEach { path ->
             val result = File(path).deleteRecursively()
@@ -716,6 +747,7 @@ class MainActivity : AppCompatActivity(), ColorPickerDialogListener, BiometricCa
 
         // Clean up cast resources
         try {
+            com.lagradost.cloudstream3.cast.tvweb.TvWebServer.stop()
             castReceiver?.stop()
             com.lagradost.cloudstream3.cast.CastAutoPlayManager.stopObserving()
             com.lagradost.cloudstream3.cast.CastSessionManager.stopAllDiscovery()
@@ -738,6 +770,19 @@ class MainActivity : AppCompatActivity(), ColorPickerDialogListener, BiometricCa
 
     private fun handleAppIntent(intent: Intent?) {
         if (intent == null) return
+
+        // Handle TV Web App foreground task notification tap (runs the real provider process on phone)
+        if (intent.action == com.lagradost.cloudstream3.cast.tvweb.TvWebCfChallengeManager.ACTION_RUN_TV_TASK) {
+            val taskId = intent.getStringExtra(com.lagradost.cloudstream3.cast.tvweb.TvWebCfChallengeManager.EXTRA_TASK_ID)
+            if (!taskId.isNullOrBlank()) {
+                window.decorView.post {
+                    com.lagradost.cloudstream3.cast.tvweb.TvWebCfChallengeManager.executeForegroundTask(
+                        this, taskId
+                    )
+                }
+            }
+            return
+        }
 
         // Handle shared links from Chrome or any app (ACTION_SEND, text/plain) -> open in Sniffer Browser
         if (intent.action == Intent.ACTION_SEND && intent.type == "text/plain") {
@@ -1252,7 +1297,7 @@ class MainActivity : AppCompatActivity(), ColorPickerDialogListener, BiometricCa
             if (appVer != lastAppAutoBackup) {
                 setKey("VERSION_NAME", BuildConfig.VERSION_NAME)
                 safe {
-                    backup(this)
+                    backup(this, isAutomatic = true)
                 }
                 safe {
                     // Recompile oat on new version

@@ -55,6 +55,19 @@
                 app:searchIcon="@drawable/search_icon"
                 tools:ignore="RtlSymmetry" />
 
+            <ImageView
+                android:id="@+id/home_tv_web_btn"
+                android:layout_width="44dp"
+                android:layout_height="44dp"
+                android:layout_marginEnd="2dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:clickable="true"
+                android:contentDescription="Smart TV Web App"
+                android:focusable="true"
+                android:padding="9dp"
+                android:src="@drawable/ic_baseline_tv_24"
+                app:tint="#9E9E9E" />
+
             <LinearLayout
                 android:id="@+id/home_head_profile_padding"
                 android:layout_width="50dp"
@@ -163,6 +176,20 @@
         android:orientation="horizontal"
         android:gravity="end"
         android:paddingHorizontal="0dp">
+
+        <ImageView
+            android:id="@+id/alternate_home_tv_web_btn"
+            android:layout_width="44dp"
+            android:layout_height="44dp"
+            android:layout_gravity="center_vertical"
+            android:layout_marginEnd="2dp"
+            android:background="?attr/selectableItemBackgroundBorderless"
+            android:clickable="true"
+            android:contentDescription="Smart TV Web App"
+            android:focusable="true"
+            android:padding="9dp"
+            android:src="@drawable/ic_baseline_tv_24"
+            app:tint="#9E9E9E" />
 
         <LinearLayout
             android:id="@+id/alternate_home_head_profile_padding"

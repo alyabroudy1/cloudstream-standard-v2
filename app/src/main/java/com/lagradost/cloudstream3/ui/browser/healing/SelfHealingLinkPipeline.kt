@@ -509,6 +509,7 @@ object SelfHealingLinkPipeline {
                             removeJavascriptInterface("SnifferBridge")
                             loadUrl("about:blank")
                             clearHistory()
+                            clearCache(false)
                             removeAllViews()
                             destroy()
                         }

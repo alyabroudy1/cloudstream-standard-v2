@@ -9,6 +9,7 @@ import com.lagradost.cloudstream3.APIHolder.apis
 import com.lagradost.cloudstream3.APIHolder.getApiFromNameNull
 import com.lagradost.cloudstream3.AcraApplication.Companion.context
 import com.lagradost.cloudstream3.AcraApplication.Companion.getKey
+import com.lagradost.cloudstream3.AcraApplication.Companion.setKey
 import com.lagradost.cloudstream3.CommonActivity.activity
 import com.lagradost.cloudstream3.HomePageList
 import com.lagradost.cloudstream3.LoadResponse
@@ -16,6 +17,8 @@ import com.lagradost.cloudstream3.MainAPI
 import com.lagradost.cloudstream3.MainActivity
 import com.lagradost.cloudstream3.MainActivity.Companion.lastError
 import com.lagradost.cloudstream3.SearchResponse
+import com.lagradost.cloudstream3.TvType
+import com.lagradost.cloudstream3.newMovieSearchResponse
 import com.lagradost.cloudstream3.amap
 import com.lagradost.cloudstream3.mvvm.Resource
 import com.lagradost.cloudstream3.mvvm.debugAssert
@@ -229,31 +232,38 @@ class HomeViewModel : ViewModel() {
                 }
 
                 val nextPage = current.currentPage + 1
-                val next = getMainPage(nextPage, mainPage.indexOfFirst { it.name == name })
+                val idx = mainPage.indexOfFirst { it.name == name }.takeIf { it >= 0 }
+                val next = getMainPage(nextPage, idx)
                 if (next is Resource.Success) {
+                    var matchedAny = false
                     next.value.filterNotNull().forEach { main ->
                         main.items.forEach { newList ->
                             val key = newList.name
                             expandable[key]?.apply {
-                                hasNext = main.hasNext
-                                currentPage = nextPage
-
-                                debugWarning({ newList.list.any { outer -> this.list.list.any { it.url == outer.url } } }) {
-                                    "Expanded contained an item that was previously already in the list\n${list.name} = ${this.list.list}\n${newList.name} = ${newList.list}"
+                                matchedAny = true
+                                val existingUrls = this.list.list.mapTo(HashSet()) { it.url }
+                                val uniqueNew = newList.list.filter { existingUrls.add(it.url) }
+                                if (uniqueNew.isNotEmpty()) {
+                                    this.list.list += uniqueNew
+                                    currentPage = nextPage
+                                    hasNext = main.hasNext
+                                } else {
+                                    // Provider returned only duplicates or empty page — stop paginating
+                                    hasNext = false
                                 }
-
-                                this.list.list += newList.list
-                                this.list.list.distinctBy { it.url } // just to be sure we are not adding the same shit for some reason
                             } ?: debugWarning {
                                 "Expanded an item not in main load named $key, current list is ${expandable.keys}"
                             }
                         }
                     }
+                    if (!matchedAny) {
+                        current.hasNext = false
+                    }
                 } else {
                     current.hasNext = false
                 }
             }
-            _page.postValue(Resource.Success(expandable))
+            _page.postValue(Resource.Success(HashMap(expandable)))
         }
 
         lock -= name
@@ -266,7 +276,23 @@ class HomeViewModel : ViewModel() {
         expandAndReturn(name)
     }
 
-    // returns the amount of items added and modifies current
+    private fun searchResponseToPreviewLoad(sr: SearchResponse): LoadResponse {
+        return com.lagradost.cloudstream3.ui.result.ResultViewModel2.LoadResponseFromSearch(
+            name = sr.name,
+            url = sr.url,
+            apiName = sr.apiName,
+            type = sr.type ?: TvType.Movie,
+            posterUrl = sr.posterUrl,
+            score = sr.score,
+            posterHeaders = sr.posterHeaders,
+            backgroundPosterUrl = sr.posterUrl,
+            id = sr.id,
+        )
+    }
+
+    // Zero-network preview builder: uses SearchResponse metadata directly so Home never fires
+    // hidden parallel repo.load() bursts (which triggered HTTP 429 / duplicate Cloudflare checks).
+    // Full details are still loaded on-demand when the user taps Play or Info.
     private suspend fun updatePreviewResponses(
         current: MutableList<LoadResponse>,
         alreadyAdded: MutableSet<String>,
@@ -286,9 +312,9 @@ class HomeViewModel : ViewModel() {
             }
         }
 
-        val add = addItems.amap { searchResponse ->
-            repo?.load(searchResponse.url)
-        }.mapNotNull { if (it != null && it is Resource.Success) it.value else null }
+        val add = addItems.map { searchResponse ->
+            searchResponseToPreviewLoad(searchResponse)
+        }
         current.addAll(add)
         return add.size
     }
@@ -298,6 +324,104 @@ class HomeViewModel : ViewModel() {
         addJob = ioSafe {
             updatePreviewResponses(previewResponses, previewResponsesAdded, currentShuffledList, 1)
             _preview.postValue(Resource.Success((previewResponsesAdded.size < currentShuffledList.size) to previewResponses))
+        }
+    }
+
+    data class CachedHomeEntry(
+        val name: String,
+        val url: String,
+        val posterUrl: String?,
+        val apiName: String,
+        val type: TvType?,
+    )
+
+    data class CachedHomeSection(
+        val name: String,
+        val items: List<CachedHomeEntry>,
+        val hasNext: Boolean,
+    )
+
+    data class CachedHomePage(
+        val savedAtMs: Long,
+        val sections: List<CachedHomeSection>,
+    )
+
+    private fun homeCacheKey(apiName: String): String = "home_swr_cache_v1/$apiName"
+
+    private fun restoreCachedHome(api: MainAPI): Boolean {
+        val cached = try {
+            getKey<CachedHomePage>(homeCacheKey(api.name))
+        } catch (_: Exception) {
+            null
+        } ?: return false
+        if (cached.sections.isEmpty()) return false
+        // Discard cache older than 24 hours
+        if (System.currentTimeMillis() - cached.savedAtMs > 24L * 60L * 60L * 1000L) return false
+
+        expandable.clear()
+        val allRestored = mutableListOf<SearchResponse>()
+        cached.sections.forEach { sec ->
+            val items = sec.items.map { e ->
+                api.newMovieSearchResponse(
+                    name = e.name,
+                    url = e.url,
+                    type = e.type ?: TvType.Movie,
+                ) {
+                    this.posterUrl = e.posterUrl
+                }
+            }
+            if (items.isNotEmpty()) {
+                allRestored.addAll(items)
+                expandable[sec.name] = ExpandableHomepageList(
+                    HomePageList(sec.name, CopyOnWriteArrayList(items)),
+                    1,
+                    sec.hasNext
+                )
+            }
+        }
+        if (expandable.isEmpty()) return false
+
+        _page.postValue(Resource.Success(HashMap(expandable)))
+        if (allRestored.isNotEmpty()) {
+            val shuffled = allRestored.distinctBy { it.url }.shuffled()
+            _randomItems.postValue(shuffled)
+            currentShuffledList = shuffled
+            previewResponses.clear()
+            previewResponsesAdded.clear()
+            shuffled.take(3).forEach { sr ->
+                previewResponsesAdded.add(sr.url)
+                previewResponses.add(searchResponseToPreviewLoad(sr))
+            }
+            if (previewResponses.isNotEmpty()) {
+                _preview.postValue(
+                    Resource.Success((previewResponsesAdded.size < currentShuffledList.size) to previewResponses)
+                )
+            }
+        }
+        return true
+    }
+
+    private fun saveCachedHome(apiName: String) {
+        try {
+            val sections = expandable.values.take(12).map { exp ->
+                CachedHomeSection(
+                    name = exp.list.name,
+                    items = exp.list.list.take(30).map { item ->
+                        CachedHomeEntry(
+                            name = item.name,
+                            url = item.url,
+                            posterUrl = item.posterUrl,
+                            apiName = item.apiName,
+                            type = item.type,
+                        )
+                    },
+                    hasNext = exp.hasNext,
+                )
+            }
+            if (sections.isNotEmpty()) {
+                setKey(homeCacheKey(apiName), CachedHomePage(System.currentTimeMillis(), sections))
+            }
+        } catch (_: Exception) {
         }
     }
 
@@ -317,9 +441,12 @@ class HomeViewModel : ViewModel() {
             return@ioSafe
         }
 
-
-        _page.postValue(Resource.Loading())
-        _preview.postValue(Resource.Loading())
+        // Stale-While-Revalidate: show cached Home Page immediately while refreshing in background
+        val showedCache = restoreCachedHome(api)
+        if (!showedCache) {
+            _page.postValue(Resource.Loading())
+            _preview.postValue(Resource.Loading())
+        }
         // cancel the current preview expand as that is no longer relevant
         addJob?.cancel()
 
@@ -371,6 +498,7 @@ class HomeViewModel : ViewModel() {
                             currentShuffledList = randomItems
                         }
                     }
+                    _page.postValue(Resource.Success(HashMap(expandable)))
                     if (previewResponses.isEmpty()) {
                         _preview.postValue(
                             Resource.Failure(
@@ -381,7 +509,7 @@ class HomeViewModel : ViewModel() {
                     } else {
                         _preview.postValue(Resource.Success((previewResponsesAdded.size < currentShuffledList.size) to previewResponses))
                     }
-                    _page.postValue(Resource.Success(expandable))
+                    saveCachedHome(api.name)
                 } catch (e: Exception) {
                     _randomItems.postValue(emptyList())
                     logError(e)
@@ -389,10 +517,12 @@ class HomeViewModel : ViewModel() {
             }
 
             is Resource.Failure -> {
-                @Suppress("UNNECESSARY_NOT_NULL_ASSERTION")
-                _page.postValue(data!!)
-                @Suppress("UNNECESSARY_NOT_NULL_ASSERTION")
-                _preview.postValue(data!!)
+                if (!showedCache) {
+                    @Suppress("UNNECESSARY_NOT_NULL_ASSERTION")
+                    _page.postValue(data!!)
+                    @Suppress("UNNECESSARY_NOT_NULL_ASSERTION")
+                    _preview.postValue(data!!)
+                }
             }
 
             else -> Unit
@@ -495,13 +625,20 @@ class HomeViewModel : ViewModel() {
             // api?.let { expandable[it.name]?.list?.list?.isNotEmpty() } == true
             val currentPage = page.value
 
-            // if we don't need to reload and we have a valid homepage or currently loading the same thing then return
+            // Never let background plugin-load events cancel an in-flight Home load (e.g. active CF solve)
             val currentLoading = isCurrentlyLoadingName
-            if (!forceReload && (currentPage is Resource.Success && currentPage.value.isNotEmpty() || (currentLoading != null && currentLoading == preferredApiName))) {
+            if (!fromUI && currentLoading != null && currentLoading == preferredApiName) {
+                return@ioSafe
+            }
+            if (!forceReload && currentPage is Resource.Success && currentPage.value.isNotEmpty()) {
                 return@ioSafe
             }
 
-            val api = getApiFromNameNull(preferredApiName)
+            val api = if (preferredApiName == com.lagradost.cloudstream3.ui.discover.DiscoverProvider.NAME) {
+                com.lagradost.cloudstream3.ui.discover.DiscoverProvider.instance
+            } else {
+                getApiFromNameNull(preferredApiName)
+            }
             if (preferredApiName == noneApi.name) {
                 // just set to random
                 if (fromUI) DataStoreHelper.currentHomePage = noneApi.name

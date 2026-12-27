@@ -198,7 +198,23 @@ class CustomDecoder(private val fallbackFormat: Format?) : SubtitleParser {
                 detector.handleData(byteArray, 0, byteArray.size)
                 detector.dataEnd()
 
-                detector.detectedCharset // "windows-1256"
+                val detected = detector.detectedCharset // e.g. "WINDOWS-1256"
+                if (detected != null) {
+                    detected
+                } else {
+                    // Fallback for short Arabic Windows-1256 .srt files where UniversalDetector
+                    // returns null: if UTF-8 decoding yields replacement chars and the locale
+                    // is Arabic or high-byte density matches Arabic CP1256, use windows-1256.
+                    val utf8Preview = String(byteArray, Charsets.UTF_8)
+                    val hasInvalidUtf8 = utf8Preview.indexOf('\uFFFD') >= 0
+                    val isArabicLocale = java.util.Locale.getDefault().language.equals("ar", ignoreCase = true)
+                    val highByteCount = byteArray.count { (it.toInt() and 0xFF) in 0xC1..0xFA }
+                    if (hasInvalidUtf8 && (isArabicLocale || highByteCount > 20)) {
+                        "windows-1256"
+                    } else {
+                        UTF_8
+                    }
+                }
             }
 
             Log.i(

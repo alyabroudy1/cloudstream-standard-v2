@@ -313,11 +313,14 @@ class HomeParentItemAdapterPreview(
         private val headProfilePic: ImageView? = itemView.findViewById(R.id.home_head_profile_pic)
         private val headProfilePicCard: View? =
             itemView.findViewById(R.id.home_head_profile_padding)
+        private val headTvWebBtn: ImageView? = itemView.findViewById(R.id.home_tv_web_btn)
 
         private val alternateHeadProfilePic: ImageView? =
             itemView.findViewById(R.id.alternate_home_head_profile_pic)
         private val alternateHeadProfilePicCard: View? =
             itemView.findViewById(R.id.alternate_home_head_profile_padding)
+        private val alternateHeadTvWebBtn: ImageView? =
+            itemView.findViewById(R.id.alternate_home_tv_web_btn)
 
         private val topPadding: View? = itemView.findViewById(R.id.home_padding)
 
@@ -519,6 +522,51 @@ class HomeParentItemAdapterPreview(
 
             alternateHeadProfilePicCard?.setOnClickListener {
                 activity?.showAccountSelectLinear()
+            }
+
+            // Smart TV Web App icon (Phone only): Green when server is ON, Gray when OFF
+            val tvButtons = listOfNotNull(headTvWebBtn, alternateHeadTvWebBtn)
+            val showTvWeb = isLayout(com.lagradost.cloudstream3.ui.settings.Globals.PHONE)
+            val updateTvIconColor: (Boolean) -> Unit = { running ->
+                val tint = android.content.res.ColorStateList.valueOf(
+                    android.graphics.Color.parseColor(if (running) "#4CAF50" else "#9E9E9E")
+                )
+                tvButtons.forEach { btn ->
+                    btn.isVisible = showTvWeb
+                    btn.imageTintList = tint
+                }
+            }
+            updateTvIconColor(com.lagradost.cloudstream3.cast.tvweb.TvWebServer.isRunning)
+            if (showTvWeb) {
+                tvButtons.forEach { btn ->
+                    btn.setOnClickListener {
+                        activity?.let { act ->
+                            com.lagradost.cloudstream3.cast.tvweb.TvWebServerDialog.show(act)
+                        }
+                    }
+                    btn.setOnLongClickListener {
+                        activity?.let { act ->
+                            if (com.lagradost.cloudstream3.cast.tvweb.TvWebServer.isRunning) {
+                                com.lagradost.cloudstream3.cast.tvweb.TvWebRemoteDialog.show(act)
+                            } else {
+                                com.lagradost.cloudstream3.cast.tvweb.TvWebServerDialog.show(act)
+                            }
+                        }
+                        true
+                    }
+                }
+                itemView.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+                    override fun onViewAttachedToWindow(v: View) {
+                        updateTvIconColor(com.lagradost.cloudstream3.cast.tvweb.TvWebServer.isRunning)
+                        com.lagradost.cloudstream3.cast.tvweb.TvWebServer.addStateListener(updateTvIconColor)
+                    }
+                    override fun onViewDetachedFromWindow(v: View) {
+                        com.lagradost.cloudstream3.cast.tvweb.TvWebServer.removeStateListener(updateTvIconColor)
+                    }
+                })
+                if (itemView.isAttachedToWindow) {
+                    com.lagradost.cloudstream3.cast.tvweb.TvWebServer.addStateListener(updateTvIconColor)
+                }
             }
 
             (binding as? FragmentHomeHeadTvBinding)?.apply {
