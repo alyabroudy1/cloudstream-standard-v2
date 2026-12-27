@@ -140,6 +140,39 @@ class ResultFragmentTv : Fragment() {
 //    }
 
     /**
+     * Keeps horizontal focus clean in both LTR and Arabic RTL:
+     * - Never sets a self-trap `nextFocusRightId = self` on Movies (in RTL, Android's fallback
+     *   `focusSearch(FOCUS_RIGHT)` reads `nextFocusRightId` directly and would trap DPAD_RIGHT!).
+     * - On Series, links `resultEpisodesShowButton` End -> `redirect_to_episodes`, and in RTL
+     *   explicitly sets `nextFocusLeftId` (read by `CommonActivity.getNextFocus(FocusDirection.End)`
+     *   on DPAD_RIGHT) to the previous visible action button so DPAD_RIGHT returns cleanly.
+     */
+    private fun updateActionBarEndFocus() {
+        binding?.apply {
+            resultSearchButton.nextFocusRightId = View.NO_ID
+            resultSearchButton.nextFocusLeftId = View.NO_ID
+            resultCastActionButton.nextFocusRightId = View.NO_ID
+            resultCastActionButton.nextFocusLeftId = View.NO_ID
+            resultBrowserButton.nextFocusRightId = View.NO_ID
+            resultBrowserButton.nextFocusLeftId = View.NO_ID
+            resultEpisodesShowButton.nextFocusRightId = View.NO_ID
+            resultEpisodesShowButton.nextFocusLeftId = View.NO_ID
+
+            if (resultEpisodesShow.isVisible) {
+                resultEpisodesShowButton.nextFocusRightId = R.id.redirect_to_episodes
+                if (resultEpisodesShowButton.isRtl()) {
+                    val prevBtnId = when {
+                        resultBrowser.isVisible -> R.id.result_browser_button
+                        resultCastAction.isVisible -> R.id.result_cast_action_button
+                        else -> R.id.result_search_Button
+                    }
+                    resultEpisodesShowButton.nextFocusLeftId = prevBtnId
+                }
+            }
+        }
+    }
+
+    /**
      * Force focus any play button.
      * Note that this will steal any focus if the episode loading is too slow (unlikely).
      */
@@ -448,7 +481,7 @@ class ResultFragmentTv : Fragment() {
             // CommonActivity.getNextFocus() already mirrors DPAD_LEFT/DPAD_RIGHT in RTL:
             //   Logical End (toward episodes panel: RIGHT in LTR, LEFT in RTL) -> reads nextFocusRightId.
             // Do NOT swap by isRtl here, or RTL double-swaps and reverses the direction.
-            resultEpisodesShowButton.nextFocusRightId = R.id.redirect_to_episodes
+            updateActionBarEndFocus()
 
             // Episode panel chain (logical Start -> End):
             //   result_episodes_show <-> dub <-> season <-> range <-> episodes
@@ -612,9 +645,7 @@ class ResultFragmentTv : Fragment() {
                 }
 
                 focusPlayButton()
-                // Stops last button right focus if it is a movie
-                if (resume.isMovie)
-                    resultSearchButton.nextFocusRightId = R.id.result_search_Button
+                updateActionBarEndFocus()
 
                 resultResumeSeriesText.text =
                     when {
@@ -820,8 +851,8 @@ class ResultFragmentTv : Fragment() {
                     else
                         resultPlayMovieButton.requestFocus()
 
-                    // Stops last button right focus
-                    resultBrowserButton.nextFocusRightId = R.id.result_browser_button
+                    // Stops last button right focus cleanly at the actual last visible button
+                    updateActionBarEndFocus()
                 }
             }
         }
@@ -977,6 +1008,7 @@ class ResultFragmentTv : Fragment() {
                             hasLoadedEpisodesOnce = true
                             resultPlaySeries.isVisible = resultResumeSeries.isGone && !comingSoon
                             resultEpisodesShow.isVisible = true && !comingSoon
+                updateActionBarEndFocus()
                             resultPlaySeriesButton.requestFocus()
                         }
                     }
@@ -1063,6 +1095,7 @@ class ResultFragmentTv : Fragment() {
 
                         val validUrl = d.url.startsWith("http")
                         resultBrowser.isVisible = validUrl
+            updateActionBarEndFocus()
                         resultBrowserButton.setOnClickListener {
                             activity?.let { act ->
                                 VideoSnifferBrowserDialog.show(

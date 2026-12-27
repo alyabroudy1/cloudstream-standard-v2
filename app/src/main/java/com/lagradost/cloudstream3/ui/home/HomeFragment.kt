@@ -667,6 +667,9 @@ class HomeFragment : Fragment() {
                 homeViewModel, accountViewModel
             )
             homeMasterRecycler.adapter = homeMasterAdapter
+            if (isLayout(TV)) {
+                homeMasterRecycler.itemAnimator = null
+            }
             //fixPaddingStatusbar(homeLoadingStatusbar)
 
             homeApiFab.isVisible = isLayout(PHONE)

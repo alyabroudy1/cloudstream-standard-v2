@@ -114,6 +114,12 @@ object TvWebServer {
     }
 
     fun start(context: Context): String? {
+        if (!com.lagradost.cloudstream3.ui.settings.Globals.isLayout(
+                com.lagradost.cloudstream3.ui.settings.Globals.PHONE
+            )
+        ) {
+            return null
+        }
         appContext = context.applicationContext
         if (isRunning && currentUrl != null) return currentUrl
 
@@ -140,7 +146,7 @@ object TvWebServer {
         }
 
         serverSocket = boundSocket
-        executor = Executors.newCachedThreadPool()
+        executor = Executors.newFixedThreadPool(16)
         isRunning = true
         currentUrl = "http://$ip:$port"
         notifyStateChanged(true)
@@ -275,6 +281,24 @@ object TvWebServer {
         return getApiFromNameNull(apiName)
     }
 
+    /** Returns the ordered list of provider names (Discover + installed providers) for the phone TV remote. */
+    fun getAvailableProviders(): List<String> {
+        val selectedHome = try {
+            AcraApplication.getKey<String>(com.lagradost.cloudstream3.utils.USER_SELECTED_HOMEPAGE_API)
+        } catch (_: Exception) {
+            null
+        }
+        return (listOf(com.lagradost.cloudstream3.ui.discover.DiscoverProvider.instance) +
+            synchronized(apis) { apis.toList() })
+            .sortedWith(
+                compareByDescending<com.lagradost.cloudstream3.MainAPI> { it.name == selectedHome }
+                    .thenByDescending { it.name == com.lagradost.cloudstream3.ui.discover.DiscoverProvider.NAME }
+                    .thenByDescending { it.hasMainPage }
+            )
+            .map { it.name }
+            .distinct()
+    }
+
     private fun handleProviders(): JSONObject {
         val arr = JSONArray()
         val selectedHome = try {
@@ -402,6 +426,8 @@ object TvWebServer {
                                         put("url", item.url)
                                         put("apiName", item.apiName)
                                         put("poster", buildProxyImgUrl(item.posterUrl, api.mainUrl))
+                                        put("type", item.type?.name ?: "")
+                                        put("isLive", item.type == com.lagradost.cloudstream3.TvType.Live)
                                         put("isLazy", false)
                                     }
                                 )
@@ -502,6 +528,8 @@ object TvWebServer {
                             put("url", item.url)
                             put("apiName", item.apiName)
                             put("poster", buildProxyImgUrl(item.posterUrl, api.mainUrl))
+                            put("type", item.type?.name ?: "")
+                            put("isLive", item.type == com.lagradost.cloudstream3.TvType.Live)
                             put("isLazy", isLazy)
                             if (isLazy) put("lazyQuery", lazyQuery)
                         }
@@ -826,29 +854,36 @@ object TvWebServer {
             .put("error", "Verification needed for $label — tap the notification on your phone.")
     }
 
+    private val proxyClient by lazy {
+        app.baseClient.newBuilder()
+            .connectTimeout(8, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
+            .callTimeout(12, java.util.concurrent.TimeUnit.SECONDS)
+            .build()
+    }
+
     private fun handleImageProxy(output: OutputStream, url: String, referer: String?) {
         if (!url.startsWith("http://", ignoreCase = true) && !url.startsWith("https://", ignoreCase = true)) {
             sendResponse(output, 404, "text/plain", ByteArray(0))
             return
         }
         try {
-            val bytesAndType = runBlocking(Dispatchers.IO) {
-                withTimeoutOrNull(10_000L) {
-                    val resp = app.get(url, referer = referer)
-                    val ct = resp.headers["Content-Type"] ?: "image/jpeg"
-                    resp.body.bytes() to ct
+            val reqBuilder = okhttp3.Request.Builder().url(url)
+            if (!referer.isNullOrBlank()) reqBuilder.header("Referer", referer)
+            proxyClient.newCall(reqBuilder.build()).execute().use { resp ->
+                val bytes = if (resp.isSuccessful) resp.body?.bytes() else null
+                if (bytes != null && bytes.isNotEmpty()) {
+                    val ct = resp.header("Content-Type") ?: "image/jpeg"
+                    sendResponse(
+                        output,
+                        200,
+                        ct,
+                        bytes,
+                        extraHeaders = mapOf("Cache-Control" to "public, max-age=3600")
+                    )
+                } else {
+                    sendResponse(output, 404, "text/plain", ByteArray(0))
                 }
-            }
-            if (bytesAndType != null && bytesAndType.first.isNotEmpty()) {
-                sendResponse(
-                    output,
-                    200,
-                    bytesAndType.second,
-                    bytesAndType.first,
-                    extraHeaders = mapOf("Cache-Control" to "public, max-age=3600")
-                )
-            } else {
-                sendResponse(output, 404, "text/plain", ByteArray(0))
             }
         } catch (_: Exception) {
             sendResponse(output, 502, "text/plain", ByteArray(0))
@@ -861,10 +896,8 @@ object TvWebServer {
             return
         }
         try {
-            val rawBytes = runBlocking(Dispatchers.IO) {
-                withTimeoutOrNull(10_000L) {
-                    app.get(url).body.bytes()
-                }
+            val rawBytes = proxyClient.newCall(okhttp3.Request.Builder().url(url).build()).execute().use { resp ->
+                if (resp.isSuccessful) resp.body?.bytes() else null
             } ?: run {
                 sendResponse(output, 504, "text/plain", ByteArray(0))
                 return

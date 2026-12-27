@@ -344,7 +344,7 @@ abstract class AbstractPlayerFragment(
                     else -> {
                         showToast(
                             "${ctx.getString(R.string.unexpected_error)}\n$errorName ($code)\n$msg",
-                            gotoNext = false
+                            gotoNext = true
                         )
                     }
                 }

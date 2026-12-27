@@ -711,22 +711,26 @@ class MainActivity : AppCompatActivity(), ColorPickerDialogListener, BiometricCa
 
     override fun onStart() {
         super.onStart()
-        // Resume cast discovery on phones only; Smart TVs act as receivers and keep discovery paused
-        // to save RAM and Wi-Fi multicast overhead.
-        if (!isLayout(TV)) {
-            ioSafe {
-                try {
-                    com.lagradost.cloudstream3.cast.CastSessionManager.startAllDiscovery(this@MainActivity)
-                } catch (_: Exception) {
-                }
+        // On-demand Cast discovery on phones to save idle Wi-Fi/mDNS battery: only resume
+        // automatically if a Cast session or Smart TV Web Host is already active (on Main thread
+        // as required by MediaRouter). Cast/TV dialogs start discovery on-demand when opened.
+        if (!isLayout(TV) &&
+            (com.lagradost.cloudstream3.cast.CastSessionManager.isConnected() ||
+                com.lagradost.cloudstream3.cast.tvweb.TvWebServer.isRunning)
+        ) {
+            try {
+                com.lagradost.cloudstream3.cast.CastSessionManager.startAllDiscovery(this@MainActivity)
+            } catch (_: Exception) {
             }
         }
     }
 
     override fun onStop() {
         super.onStop()
-        // Pause background cast discovery when app is not visible and no cast session is active
-        if (!com.lagradost.cloudstream3.cast.CastSessionManager.isConnected()) {
+        // Pause background cast discovery when app is not visible and no cast/host session is active
+        if (!com.lagradost.cloudstream3.cast.CastSessionManager.isConnected() &&
+            !com.lagradost.cloudstream3.cast.tvweb.TvWebServer.isRunning
+        ) {
             try {
                 com.lagradost.cloudstream3.cast.CastSessionManager.stopAllDiscovery()
             } catch (_: Exception) {
@@ -1453,6 +1457,12 @@ class MainActivity : AppCompatActivity(), ColorPickerDialogListener, BiometricCa
                         PluginManager.___DO_NOT_CALL_FROM_A_PLUGIN_updateAllOnlinePluginsAndLoadThem(
                             this@MainActivity
                         )
+                        if (isLayout(PHONE)) {
+                            com.lagradost.cloudstream3.cast.tvweb.TvWebTemplateManager.refreshAsync(
+                                this@MainActivity,
+                                force = false
+                            )
+                        }
                     } else {
                         ___DO_NOT_CALL_FROM_A_PLUGIN_loadAllOnlinePlugins(this@MainActivity)
                     }

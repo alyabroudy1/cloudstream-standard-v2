@@ -111,7 +111,18 @@ class PackedJsEmbedResolver(
             } catch (_: Exception) {
                 ""
             }
-            val combined = if (unpacked.isNotBlank()) "$html\n$unpacked" else html
+            val decodedBase64 = extractDecodedBase64Snippets(html)
+            val combined = buildString {
+                append(html)
+                if (unpacked.isNotBlank()) {
+                    append('\n')
+                    append(unpacked)
+                }
+                if (decodedBase64.isNotBlank()) {
+                    append('\n')
+                    append(decodedBase64)
+                }
+            }.replace("\\u002f", "/").replace("\\u002F", "/")
 
             val embedOrigin = try {
                 val parsed = Uri.parse(embedUrl)
@@ -195,8 +206,24 @@ class PackedJsEmbedResolver(
         }
     }
 
+    private fun extractDecodedBase64Snippets(html: String): String {
+        val sb = StringBuilder()
+        ATOB_REGEX.findAll(html).take(12).forEach { match ->
+            val raw = match.groupValues[1]
+            try {
+                val decoded = String(android.util.Base64.decode(raw, android.util.Base64.DEFAULT), Charsets.UTF_8)
+                if (decoded.contains("http://", ignoreCase = true) || decoded.contains("https://", ignoreCase = true)) {
+                    sb.append(decoded).append('\n')
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        return sb.toString()
+    }
+
     companion object {
         private const val TAG = "PackedJsEmbedRes"
+        private val ATOB_REGEX = Regex("""atob\(\s*["']([A-Za-z0-9+/=]{24,512})["']\s*\)""")
         private val MEDIA_URL_REGEX = Regex(
             """https?://[^"'\s<>\\]+(?:\.m3u8|\.mp4|master\.txt|index\.txt)[^"'\s<>\\]*""",
             RegexOption.IGNORE_CASE

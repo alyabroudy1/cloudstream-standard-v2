@@ -64,8 +64,19 @@ object SelfHealingLinkPipeline {
     private const val MAX_EMBED_CANDIDATES = 8
     private const val MAX_WEBVIEW_EMBED_PROBES = 2
 
-    private const val MOBILE_USER_AGENT =
-        "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
+    @Volatile
+    private var cachedWebViewUa: String? = null
+
+    private fun resolveUserAgent(context: Context): String {
+        cachedWebViewUa?.let { return it }
+        val ua = try {
+            WebSettings.getDefaultUserAgent(context)
+        } catch (_: Throwable) {
+            "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
+        }
+        cachedWebViewUa = ua
+        return ua
+    }
 
     private val IGNORED_HEADERS = setOf(
         "host", "accept-encoding", "range", "connection", "content-length",
@@ -120,6 +131,7 @@ object SelfHealingLinkPipeline {
     ): Boolean {
         Log.d(TAG, "Starting Tier-2 self-healing pipeline for [$providerName]: $pageUrl")
 
+        val effectiveUa = resolveUserAgent(appCtx)
         val workerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val emittedLinkUrls = Collections.synchronizedSet(HashSet<String>())
         val emittedSubUrls = Collections.synchronizedSet(HashSet<String>())
@@ -185,7 +197,7 @@ object SelfHealingLinkPipeline {
                 }
             }
             if (cleanHeaders.keys.none { it.equals("User-Agent", ignoreCase = true) }) {
-                cleanHeaders["User-Agent"] = MOBILE_USER_AGENT
+                cleanHeaders["User-Agent"] = effectiveUa
             }
             val effectiveReferer = cleanHeaders.entries
                 .firstOrNull { it.key.equals("Referer", ignoreCase = true) }?.value
@@ -256,7 +268,7 @@ object SelfHealingLinkPipeline {
                 if (!doneSignal.isCompleted && emittedCount.get() == 0) {
                     webView?.loadUrl(
                         embedUrl,
-                        mapOf("User-Agent" to MOBILE_USER_AGENT, "Referer" to refUrl)
+                        mapOf("User-Agent" to effectiveUa, "Referer" to refUrl)
                     )
                 }
             }
@@ -290,7 +302,7 @@ object SelfHealingLinkPipeline {
                                 embedUrl = cleanUrl,
                                 refererUrl = ref,
                                 providerName = providerName,
-                                userAgent = MOBILE_USER_AGENT,
+                                userAgent = effectiveUa,
                                 subtitleCallback = { sub -> emitSubtitle(sub) },
                                 linkCallback = { link -> emitLink(link) },
                             )
@@ -346,7 +358,7 @@ object SelfHealingLinkPipeline {
                 workerScope.launch(Dispatchers.Main.immediate) {
                     if (!doneSignal.isCompleted) {
                         val headers = LinkedHashMap<String, String>()
-                        headers["User-Agent"] = MOBILE_USER_AGENT
+                        headers["User-Agent"] = effectiveUa
                         if (ref.startsWith("http", ignoreCase = true)) headers["Referer"] = ref
                         webView?.loadUrl(cleanTarget, headers)
                     }
@@ -372,7 +384,7 @@ object SelfHealingLinkPipeline {
                         blockNetworkImage = true
                         loadsImagesAutomatically = false
                         cacheMode = WebSettings.LOAD_DEFAULT
-                        userAgentString = MOBILE_USER_AGENT
+                        userAgentString = effectiveUa
                         mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
                         mediaPlaybackRequiresUserGesture = false
                         javaScriptCanOpenWindowsAutomatically = false
@@ -490,7 +502,7 @@ object SelfHealingLinkPipeline {
                     }
                 }
 
-                wv.loadUrl(pageUrl, mapOf("User-Agent" to MOBILE_USER_AGENT))
+                wv.loadUrl(pageUrl, mapOf("User-Agent" to effectiveUa))
             }
 
             withTimeoutOrNull(timeoutMs) {

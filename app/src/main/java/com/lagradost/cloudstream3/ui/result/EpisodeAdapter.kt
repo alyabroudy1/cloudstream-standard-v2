@@ -27,6 +27,7 @@ import com.lagradost.cloudstream3.ui.settings.Globals.PHONE
 import com.lagradost.cloudstream3.ui.settings.Globals.TV
 import com.lagradost.cloudstream3.ui.settings.Globals.isLayout
 import com.lagradost.cloudstream3.utils.AppContextUtils.html
+import com.lagradost.cloudstream3.utils.AppContextUtils.isRtl
 import com.lagradost.cloudstream3.utils.ImageLoader.loadImage
 import com.lagradost.cloudstream3.utils.UIHelper.toPx
 import com.lagradost.cloudstream3.utils.VideoDownloadHelper
@@ -192,14 +193,14 @@ class EpisodeAdapter(
                     episodeHolder.setPadding(0)
                 }
 
-                if (isLayout(TV)) {
-                    // CommonActivity.getNextFocus() mirrors DPAD_LEFT/DPAD_RIGHT in RTL automatically,
-                    // so nextFocusRightId = logical End (download) and nextFocusLeftId = logical Start (card).
-                    episodeHolderLarge.nextFocusRightId = R.id.download_button
-                    downloadButton.nextFocusLeftId = R.id.episode_holder_large
-                }
-
                 downloadButton.isVisible = hasDownloadSupport
+                if (isLayout(TV)) {
+                    // Only wire explicit End focus to downloadButton when visible and not RTL
+                    // (in RTL, Android's fallback focusSearch(FOCUS_RIGHT) reads nextFocusRightId directly).
+                    val wireDownload = hasDownloadSupport && !episodeHolderLarge.isRtl()
+                    episodeHolderLarge.nextFocusRightId = if (wireDownload) R.id.download_button else View.NO_ID
+                    downloadButton.nextFocusLeftId = if (wireDownload) R.id.episode_holder_large else View.NO_ID
+                }
                 downloadButton.setDefaultClickListener(
                     VideoDownloadHelper.DownloadEpisodeCached(
                         name = card.name,
@@ -394,12 +395,12 @@ class EpisodeAdapter(
             }
 
             binding.apply {
-                if (isLayout(TV)) {
-                    // CommonActivity.getNextFocus() mirrors DPAD_LEFT/DPAD_RIGHT in RTL automatically.
-                    episodeHolder.nextFocusRightId = R.id.download_button
-                    downloadButton.nextFocusLeftId = R.id.episode_holder
-                }
                 downloadButton.isVisible = hasDownloadSupport
+                if (isLayout(TV)) {
+                    val wireDownload = hasDownloadSupport && !episodeHolder.isRtl()
+                    episodeHolder.nextFocusRightId = if (wireDownload) R.id.download_button else View.NO_ID
+                    downloadButton.nextFocusLeftId = if (wireDownload) R.id.episode_holder else View.NO_ID
+                }
                 downloadButton.setDefaultClickListener(
                     VideoDownloadHelper.DownloadEpisodeCached(
                         name = card.name,

@@ -124,15 +124,15 @@ class SearchViewModel : ViewModel() {
 
     /**
      * Builds an immutable, DiffUtil-safe snapshot of non-empty provider results.
-     * Ranks real result items and provider rows by relevance to [lastQuery] (exact/strong
-     * matches first, preserving arrival order within each tier), followed by lazy placeholder
-     * providers at the bottom.
+     * Ranks items inside each row by relevance to [lastQuery] while keeping real provider rows in
+     * stable arrival order (never inserting late-arriving rows above rows the user is already
+     * browsing on TV), followed by lazy placeholder providers at the bottom.
      */
     private fun snapshotCurrentSearch(): Map<String, ExpandableSearchList> {
         val qLower = lastQuery?.trim()?.lowercase().orEmpty()
         val qTokens = qLower.split(Regex("""\s+""")).filter { it.length >= 2 }
         return synchronized(searchMapLock) {
-            val realScored = mutableListOf<Triple<String, ExpandableSearchList, Int>>()
+            val real = LinkedHashMap<String, ExpandableSearchList>()
             val lazy = LinkedHashMap<String, ExpandableSearchList>()
             for ((name, value) in expandableSearches) {
                 if (value.list.isEmpty()) continue
@@ -148,33 +148,15 @@ class SearchViewModel : ViewModel() {
                     val sortedItems = if (qLower.isNotBlank()) {
                         itemsCopy.sortedByDescending { relevanceScore(it.name, qLower, qTokens) }
                     } else itemsCopy
-                    val bestScore = if (qLower.isNotBlank()) {
-                        sortedItems.firstOrNull()?.let { relevanceScore(it.name, qLower, qTokens) } ?: 0
-                    } else 0
-                    val tier = when {
-                        bestScore >= 80 -> 2
-                        bestScore >= 40 -> 1
-                        else -> 0
-                    }
-                    realScored.add(
-                        Triple(
-                            name,
-                            ExpandableSearchList(
-                                list = sortedItems,
-                                currentPage = value.currentPage,
-                                hasNext = value.hasNext
-                            ),
-                            tier
-                        )
+                    real[name] = ExpandableSearchList(
+                        list = sortedItems,
+                        currentPage = value.currentPage,
+                        hasNext = value.hasNext
                     )
                 }
             }
-            // Stable sort by relevance tier so arrival order is preserved within each tier
-            val orderedReal = realScored.sortedByDescending { it.third }
-            LinkedHashMap<String, ExpandableSearchList>(orderedReal.size + lazy.size).apply {
-                for ((name, list, _) in orderedReal) {
-                    put(name, list)
-                }
+            LinkedHashMap<String, ExpandableSearchList>(real.size + lazy.size).apply {
+                putAll(real)
                 putAll(lazy)
             }
         }

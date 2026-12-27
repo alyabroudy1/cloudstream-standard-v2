@@ -1132,12 +1132,39 @@ class CS3IPlayer : IPlayer {
                 )
 
         // Because "Java rules" the media3 team hates to do open classes so we have to copy paste the entire thing to add a custom extractor
+        // Fast-fail policy: immediately fail on expired/blocked CDN tokens (401/403/404/410/451)
+        // or HTML error pages instead of stalling 6-15s on retries, enabling instant mirror failover.
+        val fastFailPolicy = object : androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy(2) {
+            override fun getRetryDelayMsFor(
+                loadErrorInfo: androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy.LoadErrorInfo
+            ): Long {
+                val ex = loadErrorInfo.exception
+                if (ex is androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException) {
+                    return when {
+                        ex.responseCode in setOf(401, 403, 404, 410, 451) -> TIME_UNSET
+                        ex.responseCode == 429 || ex.responseCode >= 500 ->
+                            if (loadErrorInfo.errorCount <= 1) 600L else TIME_UNSET
+                        else -> TIME_UNSET
+                    }
+                }
+                if (ex is androidx.media3.datasource.HttpDataSource.InvalidContentTypeException) {
+                    return TIME_UNSET
+                }
+                return if (loadErrorInfo.errorCount <= 2) {
+                    600L * loadErrorInfo.errorCount
+                } else {
+                    TIME_UNSET
+                }
+            }
+        }
+
         // This includes the updated MKV extractor that enabled seeking in formats where the seek information is at the back of the file
         val extractorFactor = UpdatedDefaultExtractorsFactory()
 
         val factory =
-            if (cacheFactory == null) DefaultMediaSourceFactory(context, extractorFactor)
-            else DefaultMediaSourceFactory(cacheFactory, extractorFactor)
+            (if (cacheFactory == null) DefaultMediaSourceFactory(context, extractorFactor)
+            else DefaultMediaSourceFactory(cacheFactory, extractorFactor))
+                .setLoadErrorHandlingPolicy(fastFailPolicy)
 
         // If there is only one item then treat it as normal, if multiple: concatenate the items.
         val videoMediaSource = if (mediaItemSlices.size == 1) {
@@ -1161,6 +1188,7 @@ class CS3IPlayer : IPlayer {
                             .build(drmCallback)
 
                         DashMediaSource.Factory(client)
+                            .setLoadErrorHandlingPolicy(fastFailPolicy)
                             .setDrmSessionManagerProvider { manager }
                             .createMediaSource(item.mediaItem)
                     }
@@ -1181,6 +1209,7 @@ class CS3IPlayer : IPlayer {
                             .build(drmCallback)
 
                         DashMediaSource.Factory(client)
+                            .setLoadErrorHandlingPolicy(fastFailPolicy)
                             .setDrmSessionManagerProvider { manager }
                             .createMediaSource(item.mediaItem)
                     }
@@ -1375,13 +1404,17 @@ class CS3IPlayer : IPlayer {
                     }
                 }
 
+                private var midPlaybackReconnectAttempts = 0
+
                 override fun onPlayerError(error: PlaybackException) {
-                    // If the Network fails then ignore the exception if the duration is set.
-                    // This is to switch mirrors automatically if the stream has not been fetched, but
-                    // allow playing the buffer without internet as then the duration is fetched.
+                    // Allow 1 quick reconnect on a brief mid-playback Wi-Fi drop; if it fails again,
+                    // escalate to ErrorEvent so GeneratorPlayer automatically fails over to the next
+                    // mirror at the exact current playback position instead of looping forever.
                     when {
                         error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED
-                                && exoPlayer?.duration != TIME_UNSET -> {
+                                && exoPlayer?.duration != TIME_UNSET
+                                && midPlaybackReconnectAttempts < 1 -> {
+                            midPlaybackReconnectAttempts++
                             exoPlayer?.prepare()
                         }
 
@@ -1392,6 +1425,7 @@ class CS3IPlayer : IPlayer {
                         }
 
                         else -> {
+                            midPlaybackReconnectAttempts = 0
                             event(ErrorEvent(error))
                         }
                     }

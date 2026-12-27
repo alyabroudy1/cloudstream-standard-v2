@@ -135,6 +135,43 @@ object TvWebRemoteDialog {
         searchRow.addView(searchBtn)
         root.addView(searchRow)
 
+        // ── Provider Picker Row ──
+        val providerBtn = Button(activity).apply {
+            text = "📺 Choose Provider on TV"
+            isAllCaps = false
+            textSize = 14f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#1B263B"))
+                cornerRadius = dp(10).toFloat()
+                setStroke(dp(1), Color.parseColor("#33415E"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(46)
+            ).apply { bottomMargin = dp(12) }
+            setOnClickListener { v ->
+                v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                val providers = TvWebServer.getAvailableProviders()
+                if (providers.isEmpty()) {
+                    Toast.makeText(activity, "No providers installed", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+                AlertDialog.Builder(activity)
+                    .setTitle("Choose Provider on TV")
+                    .setItems(providers.toTypedArray()) { _, which ->
+                        val picked = providers[which]
+                        TvWebServer.sendRemoteCommand("provider", picked)
+                        text = "📺 Provider: $picked"
+                        Toast.makeText(activity, "Switched TV to $picked", Toast.LENGTH_SHORT).show()
+                    }
+                    .setNegativeButton("Cancel", null)
+                    .show()
+            }
+        }
+        root.addView(providerBtn)
+
         // ── Tactile D-Pad ──
         fun makeRow() = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL

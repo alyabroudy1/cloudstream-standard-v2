@@ -138,12 +138,21 @@ class GoogleCastDeviceDiscovery : DeviceDiscovery {
      */
     private fun routeToCastDevice(route: MediaRouter.RouteInfo): CastDevice? {
         val name = route.name ?: return null
+        val resolvedHost = try {
+            @Suppress("DEPRECATION")
+            com.google.android.gms.cast.CastDevice.getFromBundle(route.extras)
+                ?.inetAddress
+                ?.hostAddress
+                .orEmpty()
+        } catch (_: Throwable) {
+            ""
+        }
 
         return CastDevice(
             id = "gcast_${route.id}",
             name = name,
-            host = "", // Google Cast SDK handles connections internally
-            port = 0,
+            host = resolvedHost,
+            port = if (resolvedHost.isNotBlank()) 8009 else 0,
             type = CastDeviceType.GOOGLE_CAST,
             capabilities = setOf(
                 DeviceCapability.VIDEO,

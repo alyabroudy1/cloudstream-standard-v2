@@ -101,6 +101,9 @@ open class ParentItemAdapter(
         if (binding !is HomepageParentBinding) return
         val info = item.list
         binding.apply {
+            if (isLayout(TV)) {
+                homeChildRecyclerview.itemAnimator = null
+            }
             val currentAdapter = homeChildRecyclerview.adapter as? HomeChildItemAdapter
             if (currentAdapter == null) {
                 homeChildRecyclerview.setRecycledViewPool(sharedPool)
@@ -122,7 +125,9 @@ open class ParentItemAdapter(
                     this.clickCallback = this@ParentItemAdapter.clickCallback
                     nextFocusUp = homeChildRecyclerview.nextFocusUpId
                     nextFocusDown = homeChildRecyclerview.nextFocusDownId
-                    submitIncomparableList(item.list.list)
+                    // Use DiffUtil submitList instead of submitIncomparableList (notifyDataSetChanged)
+                    // so TV D-pad focus is preserved on the current card during list updates.
+                    submitList(item.list.list)
                 }
             }
 

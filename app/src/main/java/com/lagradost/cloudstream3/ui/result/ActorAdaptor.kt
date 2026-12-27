@@ -85,12 +85,9 @@ class ActorAdaptor(
                 Pair(actor.voiceActor?.image, actor.actor.image)
             }
 
-            // Fix tv focus escaping the recyclerview
-            if (position == 0) {
-                itemView.nextFocusLeftId = R.id.result_cast_items
-            } else if ((position - 1) == itemCount) {
-                itemView.nextFocusRightId = R.id.result_cast_items
-            }
+            // Reset recycled focus overrides so LTR and Arabic RTL never inherit stale edge traps
+            itemView.nextFocusLeftId = View.NO_ID
+            itemView.nextFocusRightId = View.NO_ID
             nextFocusUpId?.let {
                 itemView.nextFocusUpId = it
             }

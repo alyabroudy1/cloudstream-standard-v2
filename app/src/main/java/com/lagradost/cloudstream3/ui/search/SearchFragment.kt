@@ -585,7 +585,11 @@ class SearchFragment : Fragment() {
                             masterRv.post { focusResolvedRow(masterRv, resolvedPos) }
                         } else if (shouldAutoFocusFirstResultOnTv && newItems.isNotEmpty()) {
                             shouldAutoFocusFirstResultOnTv = false
-                            masterRv.post { masterRv.requestFocus() }
+                            masterRv.post {
+                                if (!masterRv.hasFocus()) {
+                                    masterRv.requestFocus()
+                                }
+                            }
                         }
                     }
                 }
@@ -643,6 +647,10 @@ class SearchFragment : Fragment() {
             //searchHistoryRecycler.layoutManager = GridLayoutManager(context, 1)
 
             searchMasterRecycler.adapter = masterAdapter
+            if (isLayout(TV)) {
+                searchMasterRecycler.itemAnimator = null
+                searchHistoryRecycler.itemAnimator = null
+            }
             //searchMasterRecycler.setLinearListLayout(isHorizontal = false, nextRight = FOCUS_SELF)
 
             searchMasterRecycler.layoutManager = GridLayoutManager(context, 1)

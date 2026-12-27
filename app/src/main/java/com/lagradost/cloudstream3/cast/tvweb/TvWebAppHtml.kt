@@ -835,6 +835,13 @@ object TvWebAppHtml {
       sub.textContent = 'Tap to solve Cloudflare';
       grad.appendChild(sub);
       card.onclick = function() { resolveLazyProvider(item.apiName, item.lazyQuery, sectionWrap); };
+    } else if (item.isLive || item.type === 'Live') {
+      var liveSub = document.createElement('div');
+      liveSub.className = 'card-sub';
+      liveSub.style.color = '#ff5252';
+      liveSub.textContent = 'LIVE';
+      grad.appendChild(liveSub);
+      card.onclick = function() { playDirectLive(item.apiName, item.url, item.name || 'Live Stream'); };
     } else {
       card.onclick = function() { openDetails(item.apiName, item.url, true); };
     }
@@ -1234,6 +1241,21 @@ object TvWebAppHtml {
       currentMode = lastBrowseMode;
       window.scrollTo(0, savedBrowseScrollY);
     }
+  }
+
+  function playDirectLive(apiName, url, title) {
+    hideCfModal();
+    var myToken = ++navToken;
+    setStatus('Opening live stream...');
+    apiRequest('/api/details?api=' + encodeURIComponent(apiName) + '&url=' + encodeURIComponent(url), myToken, function(d) {
+      var epData = (d && d.episodes && d.episodes.length >= 1 && d.episodes[0].data) ? d.episodes[0].data : url;
+      loadAndPlay(d.apiName || apiName, epData, (d && d.url) || url, (d && d.title) || title || 'Live Stream');
+    }, function() {
+      // Fallback: try resolving links directly with item URL
+      loadAndPlay(apiName, url, url, title || 'Live Stream');
+    }, function() {
+      if (myToken === navToken) playDirectLive(apiName, url, title);
+    });
   }
 
   function openDetails(apiName, url, push) {
@@ -1789,6 +1811,17 @@ object TvWebAppHtml {
   });
 
   function executeRemoteCommand(cmd, text) {
+    if (cmd === 'provider') {
+      var pname = (text || '').replace(/^\s+|\s+$/g, '');
+      if (pname) {
+        if (hasClass(providerModal, 'show')) closeProviderModal();
+        if (hasClass(cfModal, 'show')) hideCfModal();
+        if (currentMode === 'player') closePlayer(false);
+        if (currentMode === 'details') goBackFromDetails();
+        loadHome(pname, true);
+      }
+      return;
+    }
     if (cmd === 'search') {
       var q = (text || '').replace(/^\s+|\s+$/g, '');
       if (q) {

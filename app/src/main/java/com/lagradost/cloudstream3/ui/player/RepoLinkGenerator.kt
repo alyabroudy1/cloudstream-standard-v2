@@ -61,10 +61,10 @@ class RepoLinkGenerator(
             }
         }
 
-        // these act as a general filter to prevent duplication of links or names
-        val currentLinksUrls = mutableSetOf<String>()       // makes all urls unique
-        val currentSubsUrls = mutableSetOf<String>()    // makes all subs urls unique
-        val lastCountedSuffix = mutableMapOf<String, UInt>()
+        // Thread-safe sets: parallel extractors invoke callbacks concurrently across IO threads
+        val currentLinksUrls = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+        val currentSubsUrls = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+        val lastCountedSuffix = java.util.concurrent.ConcurrentHashMap<String, UInt>()
 
         synchronized(currentCache) {
             val outdatedCache =

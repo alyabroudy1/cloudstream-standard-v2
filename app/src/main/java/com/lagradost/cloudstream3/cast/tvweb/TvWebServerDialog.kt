@@ -23,7 +23,7 @@ import androidx.appcompat.widget.SwitchCompat
 import com.lagradost.cloudstream3.cast.CastSessionManager
 import com.lagradost.cloudstream3.utils.Coroutines.ioSafe
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
@@ -34,6 +34,12 @@ import kotlinx.coroutines.withContext
 object TvWebServerDialog {
 
     fun show(activity: Activity) {
+        if (!com.lagradost.cloudstream3.ui.settings.Globals.isLayout(
+                com.lagradost.cloudstream3.ui.settings.Globals.PHONE
+            )
+        ) {
+            return
+        }
         val dp = { v: Int -> (v * activity.resources.displayMetrics.density).toInt() }
 
         val root = LinearLayout(activity).apply {
@@ -86,36 +92,54 @@ object TvWebServerDialog {
                     Toast.makeText(activity, "Turn on Smart TV Host first", Toast.LENGTH_SHORT).show()
                     return@setOnClickListener
                 }
-                Toast.makeText(activity, "Scanning Wi-Fi for Smart TVs...", Toast.LENGTH_SHORT).show()
-                ioSafe {
-                    try {
-                        CastSessionManager.startAllDiscovery(activity)
-                    } catch (_: Exception) {}
-                    var tvs = SamsungTvBrowserLauncher.findSmartTvs()
-                    if (tvs.isEmpty()) {
-                        delay(2_000L)
-                        tvs = SamsungTvBrowserLauncher.findSmartTvs()
-                    }
-                    withContext(Dispatchers.Main) {
-                        val labels = tvs.map {
-                            "${it.name} [${it.platform.label}]"
-                        } + listOf("Other TV / Projector (Copy URL)")
+                // MediaRouter (Google Cast / NVIDIA SHIELD) MUST be started on the Main thread!
+                try {
+                    CastSessionManager.startAllDiscovery(activity)
+                } catch (_: Exception) {}
 
-                        AlertDialog.Builder(activity)
-                            .setTitle(if (tvs.isEmpty()) "No Samsung / LG TV Found" else "Choose Smart TV")
-                            .setItems(labels.toTypedArray()) { _, idx ->
-                                if (idx < tvs.size) {
-                                    launchToSingleTv(activity, tvs[idx], targetUrl)
-                                } else {
-                                    val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                    cm?.setPrimaryClip(ClipData.newPlainText("CloudStream TV URL", targetUrl))
-                                    Toast.makeText(activity, "Copied: $targetUrl", Toast.LENGTH_SHORT).show()
+                val currentList = mutableListOf<SamsungTvBrowserLauncher.DiscoveredSmartTv>()
+                val displayLabels = mutableListOf("Scanning Wi-Fi for Cast & Smart TVs...")
+                val listAdapter = android.widget.ArrayAdapter(
+                    activity,
+                    android.R.layout.simple_list_item_1,
+                    displayLabels
+                )
+
+                val pickerDialog = AlertDialog.Builder(activity)
+                    .setTitle("Choose Cast / Smart TV")
+                    .setAdapter(listAdapter) { _, idx ->
+                        if (idx in currentList.indices) {
+                            launchToSingleTv(activity, currentList[idx], targetUrl)
+                        }
+                    }
+                    .setNegativeButton("Cancel", null)
+                    .create()
+
+                val collectJob = kotlinx.coroutines.CoroutineScope(
+                    kotlinx.coroutines.SupervisorJob() + Dispatchers.IO
+                ).launch {
+                    CastSessionManager.allDevices.collect {
+                        val tvs = SamsungTvBrowserLauncher.findSmartTvs()
+                        withContext(Dispatchers.Main) {
+                            if (!pickerDialog.isShowing) return@withContext
+                            currentList.clear()
+                            currentList.addAll(tvs)
+                            displayLabels.clear()
+                            if (tvs.isEmpty()) {
+                                displayLabels.add("Scanning Wi-Fi for Cast & Smart TVs...")
+                            } else {
+                                tvs.forEach { tv ->
+                                    displayLabels.add("${tv.name} [${tv.platform.label}]")
                                 }
                             }
-                            .setNegativeButton("Cancel", null)
-                            .show()
+                            listAdapter.notifyDataSetChanged()
+                        }
                     }
                 }
+                pickerDialog.setOnDismissListener {
+                    collectJob.cancel()
+                }
+                pickerDialog.show()
             }
         }
 
@@ -139,31 +163,6 @@ object TvWebServerDialog {
             gravity = Gravity.CENTER
             setPadding(0, dp(8), 0, dp(2))
             text = TvWebTemplateManager.getStatusSummary(activity)
-        }
-
-        val updateUiBtn = Button(activity).apply {
-            text = "Update TV Web UI (omarC)"
-            isAllCaps = false
-            setTextColor(Color.WHITE)
-            setBackgroundColor(Color.parseColor("#263238"))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(8) }
-            setOnClickListener {
-                Toast.makeText(activity, "Checking omarC for TV Web UI update...", Toast.LENGTH_SHORT).show()
-                ioSafe {
-                    val res = TvWebTemplateManager.refreshNow(activity, force = true)
-                    withContext(Dispatchers.Main) {
-                        uiStatusTv.text = TvWebTemplateManager.getStatusSummary(activity)
-                        res.onSuccess { msg ->
-                            Toast.makeText(activity, "$msg — refresh TV browser", Toast.LENGTH_SHORT).show()
-                        }.onFailure { err ->
-                            Toast.makeText(activity, err.message ?: "Update failed", Toast.LENGTH_SHORT).show()
-                        }
-                    }
-                }
-            }
         }
 
         val batteryBtn = Button(activity).apply {
@@ -201,7 +200,6 @@ object TvWebServerDialog {
         activeControls.addView(urlTv)
         activeControls.addView(openOnTvBtn)
         activeControls.addView(openRemoteBtn)
-        activeControls.addView(updateUiBtn)
         activeControls.addView(batteryBtn)
         activeControls.addView(uiStatusTv)
 
@@ -291,9 +289,11 @@ object TvWebServerDialog {
                 res.onSuccess { msg ->
                     Toast.makeText(activity, msg, Toast.LENGTH_SHORT).show()
                 }.onFailure { err ->
+                    val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    cm?.setPrimaryClip(ClipData.newPlainText("CloudStream TV URL", targetUrl))
                     Toast.makeText(
                         activity,
-                        err.message ?: "Failed to open on ${tv.name}",
+                        err.message ?: "Failed to open on ${tv.name} — URL copied",
                         Toast.LENGTH_LONG
                     ).show()
                 }

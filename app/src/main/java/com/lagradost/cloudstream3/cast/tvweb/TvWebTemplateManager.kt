@@ -33,7 +33,7 @@ object TvWebTemplateManager {
     private const val PREF_ETAG = "tvweb_remote_template_etag"
     private const val PREF_LAST_CHECK = "tvweb_remote_template_last_check"
     private const val PREF_VERSION = "tvweb_remote_template_version"
-    private const val AUTO_CHECK_INTERVAL_MS = 3 * 60 * 60 * 1000L // 3 hours
+    private const val AUTO_CHECK_INTERVAL_MS = 15 * 60 * 1000L // 15 min (304 Not Modified when unchanged)
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val versionRegex = Regex("""<!--\s*tvweb-version:\s*([^\s>]+)\s*-->""", RegexOption.IGNORE_CASE)
